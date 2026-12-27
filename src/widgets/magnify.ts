@@ -1,5 +1,6 @@
 import { store, type Style } from "@tarve/core";
 import { config, reservesSpace, type WidgetInstance } from "../config";
+import { currentBar } from "../dock/bar-context";
 import { dockEdge, dockVertical, taskbarPrefs } from "../services/taskbar-prefs";
 import { elastic, springOf } from "../motion";
 import { devicePx, ui } from "../theme";
@@ -15,21 +16,21 @@ import { onShellEvent, watchPointerLeave } from "../native/shell-events";
  *
  * "wave" is a small one that leaves the slots alone: the icons grow where they are, over their plates.
  */
-export type MagnifyRowId = "dock" | "preview";
+export type MagnifyRowId = string;
 
 /** Pointer position over each row, in unmagnified px from its first slot; null while outside. */
-const pointer = store({ dock: null as number | null, preview: null as number | null });
+const pointer = store<Record<string, number | null>>({ dock: null, preview: null });
 /** Where the pointer left each row, while its icons shrink back (see magnifyBitmap). */
-const leaving = store({ dock: null as number | null, preview: null as number | null });
-const leaveTimers: Partial<Record<MagnifyRowId, ReturnType<typeof setTimeout>>> = {};
-const enteredAt: Record<MagnifyRowId, number> = { dock: 0, preview: 0 };
-const widths: Partial<Record<MagnifyRowId, number>> = {};
-const watchers: Partial<Record<MagnifyRowId, () => void>> = {};
+const leaving = store<Record<string, number | null>>({ dock: null, preview: null });
+const leaveTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+const enteredAt: Record<string, number> = { dock: 0, preview: 0 };
+const widths: Record<string, number | undefined> = {};
+const watchers: Record<string, (() => void) | undefined> = {};
 
 function release(id: MagnifyRowId) {
   watchers[id]?.();
   delete watchers[id];
-  const u = pointer[id];
+  const u = pointer[id] ?? null;
   if (u === null) return;
   pointer[id] = null;
   leaving[id] = u;
@@ -90,7 +91,7 @@ export const waving = () => config.hoverEffect === "wave";
 export const magnifying = () => spreading() || waving();
 
 /** The dock row runs down a column on a side edge: the effect works along y and grows across x. */
-const columnRow = (id: MagnifyRowId) => id === "dock" && dockVertical();
+const columnRow = (id: MagnifyRowId) => id !== "preview" && dockVertical();
 
 /** Radius of the bell, in slots: like the Dock, about three icons each side react; in a wave, the neighbours. */
 const RANGE = 3;
@@ -142,7 +143,7 @@ export function magnifyRowProps(id: MagnifyRowId, row: () => MagnifyRow, onResiz
       // first slot, so the unmagnified position stays where it is on screen.
       const extra = Math.max(0, (widths[id] ?? base + 2 * r.inset) - 2 * r.inset - base);
       const u = Math.max(-r.slot, Math.min(base + r.slot, x - r.inset - r.anchor * extra));
-      if (pointer[id] === null) enteredAt[id] = Date.now();
+      if ((pointer[id] ?? null) === null) enteredAt[id] = Date.now();
       pointer[id] = u;
       watchers[id] ??= whenPointerGone(() => release(id));
     },
@@ -160,7 +161,7 @@ function bell(u: number, index: number, m: MagnifyMetrics, peak: number) {
 
 /** Scale of the icon in slot `index` (0-based) for the current pointer. */
 export function magnifyScale(id: MagnifyRowId, index: number, m: MagnifyMetrics) {
-  const u = pointer[id];
+  const u = pointer[id] ?? null;
   if (u === null || !magnifying()) return 1;
   return bell(u, index, m, maxScale(m));
 }
@@ -173,8 +174,8 @@ export function magnifyScale(id: MagnifyRowId, index: number, m: MagnifyMetrics)
 export function magnifyBitmap(id: MagnifyRowId, index: number, m: MagnifyMetrics) {
   if (!magnifying()) return m.icon;
   const peak = maxScale(m);
-  const u = pointer[id];
-  const left = leaving[id];
+  const u = pointer[id] ?? null;
+  const left = leaving[id] ?? null;
   // A wave has two or three sizes, where its icons rest under a still pointer: each its own bitmap,
   // drawn 1:1, and kept while the icon shrinks back.
   if (waving()) {
@@ -251,7 +252,7 @@ export function magnifyStyles(id: MagnifyRowId, index: number, m: MagnifyMetrics
   const ms = speed();
   // Entering and leaving ease in the configured time; while the pointer moves the icons follow it
   // closely, as on macOS.
-  const following = pointer[id] !== null && Date.now() - enteredAt[id] > ms;
+  const following = (pointer[id] ?? null) !== null && Date.now() - (enteredAt[id] ?? 0) > ms;
   const duration = following ? Math.min(ms, 60) : ms;
   const t = !following && springs() ? { duration: SPRING_MS, easing: springOf(SPRING_MS) } : { duration, easing: "easeOut" as const };
   const size = grown(m.icon, s);
@@ -307,11 +308,11 @@ export function magnifyStyles(id: MagnifyRowId, index: number, m: MagnifyMetrics
   };
 }
 
-/* The dock's Start + Apps group, in config order. Apps widgets report how many icons they show. */
+/* The dock's Start + Apps group, in config order. Apps widgets report how many icons they show per bar. */
 const appCounts = new Map<string, number>();
 
-export function setAppCount(instanceId: string, count: number) {
-  appCounts.set(instanceId, count);
+export function setAppCount(instanceId: string, count: number, barId = currentBar().barId) {
+  appCounts.set(`${barId}:${instanceId}`, count);
 }
 
 const groupCore = (type: string) => type === "start" || type === "apps";
@@ -334,7 +335,7 @@ export function searchSlots(look: string) {
  * Whether a widget sits in the Start + Apps group. Search joins it when placed right next to
  * Start or Apps, as the taskbar's Search sits between Start and the app buttons.
  */
-export function inDockGroup(id: string, list: readonly WidgetInstance[] = config.widgets) {
+export function inDockGroup(id: string, list: readonly WidgetInstance[] = currentBar().widgets) {
   const i = list.findIndex((w) => w.id === id);
   const w = list[i];
   if (!w) return false;
@@ -343,10 +344,10 @@ export function inDockGroup(id: string, list: readonly WidgetInstance[] = config
   return groupCore(list[i - 1]?.type ?? "") || groupCore(list[i + 1]?.type ?? "");
 }
 
-function slotsOf(w: WidgetInstance) {
+function slotsOf(w: WidgetInstance, list: readonly WidgetInstance[], barId: string) {
   if (w.type === "start") return 1;
-  if (w.type === "apps") return appCounts.get(w.id) ?? 0;
-  if (w.type === SEARCH_TYPE && inDockGroup(w.id)) return searchSlots(String((w.config as { width?: string }).width ?? "system"));
+  if (w.type === "apps") return appCounts.get(`${barId}:${w.id}`) ?? 0;
+  if (w.type === SEARCH_TYPE && inDockGroup(w.id, list)) return searchSlots(String((w.config as { width?: string }).width ?? "system"));
   return 0;
 }
 
@@ -355,46 +356,78 @@ function slotsOf(w: WidgetInstance) {
  * button instead of running under the other widgets: the dock measures the other widgets and the
  * screen, and each apps widget takes the slots left, in order.
  */
-export const dockRoom = store({
+export interface BarRoom {
   /** Logical width of the dock's monitor (0 until known). */
-  screen: 0,
+  screen: number;
   /** Measured widths of the widgets outside the group. */
-  widths: {} as Record<string, number>,
+  widths: Record<string, number>;
   /** App slots the group has room for. */
-  appSlots: Infinity,
+  appSlots: number;
+}
+
+const barRooms = store<Record<string, BarRoom>>({
+  primary: { screen: 0, widths: {}, appSlots: Infinity },
 });
 
-export function noteSlotWidth(id: string, width: number) {
-  if (Math.abs((dockRoom.widths[id] ?? -1) - width) > 0.5) dockRoom.widths = { ...dockRoom.widths, [id]: width };
+export function roomOf(barId: string): BarRoom {
+  let room = barRooms[barId];
+  if (!room) {
+    barRooms[barId] = { screen: 0, widths: {}, appSlots: Infinity };
+    room = barRooms[barId]!;
+  }
+  return room;
+}
+
+export function deleteBarRoom(barId: string) {
+  if (barId === "primary") return;
+  delete barRooms[barId];
+  delete widths[barId];
+  delete enteredAt[barId];
+  delete pointer[barId];
+  delete leaving[barId];
+  clearTimeout(leaveTimers[barId]);
+  delete leaveTimers[barId];
+  watchers[barId]?.();
+  delete watchers[barId];
+  const prefix = `${barId}:`;
+  for (const key of [...appCounts.keys()]) if (key.startsWith(prefix)) appCounts.delete(key);
+  for (const key of [...appWanted.keys()]) if (key.startsWith(prefix)) appWanted.delete(key);
+}
+
+export const dockRoom = barRooms.primary!;
+
+export function noteSlotWidth(id: string, width: number, barId = currentBar().barId) {
+  const room = roomOf(barId);
+  if (Math.abs((room.widths[id] ?? -1) - width) > 0.5) room.widths = { ...room.widths, [id]: width };
 }
 
 /** Slots the group spends on Start and Search (everything but app icons). */
-export function fixedGroupSlots() {
+export function fixedGroupSlots(list: readonly WidgetInstance[] = currentBar().widgets, barId = currentBar().barId) {
   let n = 0;
-  for (const w of config.widgets) if (w.type !== "apps") n += slotsOf(w);
+  for (const w of list) if (w.type !== "apps") n += slotsOf(w, list, barId);
   return n;
 }
 
 const appWanted = new Map<string, number>();
 
 /** How many icon slots apps widget `id` may use when it has `wanted` icons. */
-export function appRoom(id: string, wanted: number) {
-  appWanted.set(id, wanted);
-  let left = dockRoom.appSlots;
-  for (const w of config.widgets) {
+export function appRoom(id: string, wanted: number, barId = currentBar().barId, list: readonly WidgetInstance[] = currentBar().widgets) {
+  appWanted.set(`${barId}:${id}`, wanted);
+  let left = roomOf(barId).appSlots;
+  for (const w of list) {
     if (w.type !== "apps") continue;
     if (w.id === id) break;
-    left -= appWanted.get(w.id) ?? 0;
+    left -= appWanted.get(`${barId}:${w.id}`) ?? 0;
   }
   return Math.max(1, left);
 }
 
 /** Index of `local` (an icon of widget `instanceId`) across the whole group. */
-export function dockIndex(instanceId: string, local: number) {
+export function dockIndex(instanceId: string, local: number, list: readonly WidgetInstance[] = currentBar().widgets, barId = currentBar().barId) {
   let index = 0;
-  for (const w of config.widgets) {
+  for (const w of list) {
     if (w.id === instanceId) return index + local;
-    index += slotsOf(w);
+    index += slotsOf(w, list, barId);
   }
   return index + local;
 }
@@ -406,8 +439,8 @@ export function dockMetrics(): MagnifyMetrics {
   return { slot: ui.app.slot, icon: ui.app.icon, height: ui.tile.height, headroom: (ui.dock.height - ui.tile.height) / 2 + strip };
 }
 
-export function dockCount() {
-    let n = 0;
-    for (const w of config.widgets) n += slotsOf(w);
-    return n;
+export function dockCount(list: readonly WidgetInstance[] = currentBar().widgets, barId = currentBar().barId) {
+  let n = 0;
+  for (const w of list) n += slotsOf(w, list, barId);
+  return n;
 }

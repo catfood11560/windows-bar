@@ -1,7 +1,8 @@
 import type { AppHandle } from "@tarve/core";
-import { saveConfig, type WidgetInstance } from "../config";
+import { config, saveConfig, type WidgetInstance } from "../config";
 import { getWidget } from "./registry";
 import { onClock } from "../services/clock";
+import { primaryDockCovered } from "../services/poller";
 import type { WidgetContext, WidgetDefinition } from "./types";
 
 export interface MountedWidget {
@@ -59,7 +60,10 @@ export function mountWidget(instance: WidgetInstance): MountedWidget | undefined
       // app nothing shows, so the tick rests and runs once when the dock is back.
       let due = Date.now() + ms;
       const sub = onClock(
-        (_now, covered) => (covered ? null : due),
+        (_now, covered) => {
+          const paused = config.secondaryWidgets.some((w) => w.id === instance.id) ? covered : primaryDockCovered();
+          return paused ? null : due;
+        },
         (now) => {
           due = Math.max(due + ms, now + 1);
           run(fn);

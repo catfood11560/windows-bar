@@ -49,6 +49,8 @@ export type AttentionEffect = "pulse" | "pulseThenLit" | "steady" | "none";
 
 export type AttentionMotion = "none" | "bounce" | "shake";
 
+export type MultiMonitorMode = "system" | "all" | "primary";
+
 type AttentionCustom = Pick<
   DockConfig,
   | "attentionColor"
@@ -89,6 +91,12 @@ export const attentionPresets: Record<Exclude<AttentionStyle, "custom">, Attenti
 export interface DockConfig {
   version: 2;
   widgets: WidgetInstance[];
+  /** Widgets shown on secondary monitor bars when multiMonitor is enabled. */
+  secondaryWidgets: WidgetInstance[];
+  /** Show bars on secondary monitors: follow Windows MMTaskbarEnabled, always show on all, or main only. */
+  multiMonitor: MultiMonitorMode;
+  /** True once legacy `sub-*` secondary widgets have been migrated onto shared main IDs. */
+  widgetsLinked?: boolean;
   /** Reserve a strip at the bottom of the screen so maximized windows stop above the dock. */
   reserveSpace: boolean;
   /** Floating dock with reserved space: paint the strip in the colour of the app in front. */
@@ -214,75 +222,168 @@ export interface DockConfig {
 export const configDir = appConfigDirectory("windows-bar");
 const configPath = join(configDir, "config.json");
 
-export const defaultConfig = (): DockConfig => ({
-  version: 2,
-  reserveSpace: true,
-  hideNativeTaskbar: false,
-  stripFollowsApp: true,
-  fullFollowsApp: false,
-  mode: "floating",
-  hoverPreview: true,
-  showDesktop: true,
-  opacity: 1,
-  acrylic: true,
-  material: "default",
-  appLight: true,
-  songLight: true,
-  pointerLight: true,
-  lightStrength: 100,
-  glassWallpaper: true,
-  ...glassPresets.crystal,
-  pearlClear: 55,
-  pearlColour: 60,
-  autoHide: false,
-  autoHideShowDelay: 0,
-  autoHideHideDelay: 400,
-  autoHideAnimation: "slide",
-  autoHideDuration: 180,
-  barHeight: 0,
-  iconScale: 100,
-  hoverEffect: "zoom",
-  hoverIntensity: 100,
-  hoverSpeed: 170,
-  glowColor: "accent",
-  blockHover: "soft",
-  blockHoverColor: "auto",
-  blockHoverIntensity: 100,
-  blockHoverSpeed: 140,
-  motion: "smooth",
-  elasticity: 60,
-  pressEffect: true,
-  fadePopups: false,
-  bottomMargin: 8,
-  align: "system",
-  cornerRadius: 18,
-  widgetGap: 6,
-  joinWidgets: false,
-  colorTransition: true,
-  runningIndicator: true,
-  attentionStyle: "windows",
-  ...attentionPresets.windows,
-  stackedIcons: true,
-  multiWindowClick: "list",
-  previewDelay: 400,
-  autostart: false,
-  autoUpdate: true,
-  language: "system",
-  widgets: [
+export const defaultConfig = (): DockConfig => {
+  const widgets: WidgetInstance[] = [
     { id: "clock-1", type: "clock-weather", config: {} },
     { id: "revenue-1", type: "revenue", config: {} },
     { id: "start-1", type: "start", config: {} },
     { id: "apps-1", type: "apps", config: {} },
     { id: "system-1", type: "system", config: {} },
     { id: "media-1", type: "now-playing", config: {} },
-  ],
-});
+  ];
+  const secondaryWidgets: WidgetInstance[] = [
+    { id: "start-1", type: "start", config: {} },
+    { id: "apps-1", type: "apps", config: {} },
+    { id: "sub-clock-1", type: "clocks-clock", config: {} },
+  ];
+  linkSharedWidgets(widgets, secondaryWidgets, false);
+  return {
+    version: 2,
+    reserveSpace: true,
+    hideNativeTaskbar: false,
+    stripFollowsApp: true,
+    fullFollowsApp: false,
+    mode: "floating",
+    hoverPreview: true,
+    showDesktop: true,
+    opacity: 1,
+    acrylic: true,
+    material: "default",
+    appLight: true,
+    songLight: true,
+    pointerLight: true,
+    lightStrength: 100,
+    glassWallpaper: true,
+    ...glassPresets.crystal,
+    pearlClear: 55,
+    pearlColour: 60,
+    autoHide: false,
+    autoHideShowDelay: 0,
+    autoHideHideDelay: 400,
+    autoHideAnimation: "slide",
+    autoHideDuration: 180,
+    barHeight: 0,
+    iconScale: 100,
+    hoverEffect: "zoom",
+    hoverIntensity: 100,
+    hoverSpeed: 170,
+    glowColor: "accent",
+    blockHover: "soft",
+    blockHoverColor: "auto",
+    blockHoverIntensity: 100,
+    blockHoverSpeed: 140,
+    motion: "smooth",
+    elasticity: 60,
+    pressEffect: true,
+    fadePopups: false,
+    bottomMargin: 8,
+    align: "system",
+    cornerRadius: 18,
+    widgetGap: 6,
+    joinWidgets: false,
+    colorTransition: true,
+    runningIndicator: true,
+    attentionStyle: "windows",
+    ...attentionPresets.windows,
+    stackedIcons: true,
+    multiWindowClick: "list",
+    previewDelay: 400,
+    autostart: false,
+    autoUpdate: true,
+    language: "system",
+    multiMonitor: "system",
+    widgetsLinked: true,
+    widgets,
+    secondaryWidgets,
+  };
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Normalizes current 3-state values and migrates legacy boolean multiMonitor configs. */
+export function normalizeMultiMonitor(raw: unknown): MultiMonitorMode {
+  if (raw === "system" || raw === "all" || raw === "primary") return raw;
+  if (raw === true) return "all";
+  if (raw === false) return "primary";
+  return "system";
+}
+
+/** Validates widget entries and deduplicates IDs within a single bar array. */
+export function sanitizeWidgets(raw: unknown, fallback: WidgetInstance[]): WidgetInstance[] {
+  if (!Array.isArray(raw)) return fallback;
+  const seen = new Set<string>();
+  const out: WidgetInstance[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    const { id, type, config: cfg } = item;
+    if (typeof id !== "string" || !id.trim() || id.startsWith("preview:")) continue;
+    if (typeof type !== "string" || !type.trim()) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, type, config: isPlainObject(cfg) ? { ...cfg } : {} });
+  }
+  return out;
+}
+
+/**
+ * Shares widget identity and backing config object across main and secondary bars for matching
+ * widgets (one-to-one by ID first, then legacy/unlinked same-type pairing), while keeping each
+ * bar's placed list and order independent.
+ */
+export function linkSharedWidgets(main: WidgetInstance[], secondary: WidgetInstance[], migrateByType = false): void {
+  const mainById = new Map(main.map((w) => [w.id, w]));
+  const allSecondaryIds = new Set(secondary.map((w) => w.id));
+  const usedOnSecondary = new Set<string>();
+
+  // Pass 1: link matching IDs of the same type; re-ID cross-bar ID collisions with mismatched types.
+  for (const sw of secondary) {
+    const mw = mainById.get(sw.id);
+    if (!mw) continue;
+    if (mw.type !== sw.type) {
+      allSecondaryIds.delete(sw.id);
+      let nextId = newInstanceId(sw.type);
+      while (mainById.has(nextId) || allSecondaryIds.has(nextId)) nextId = newInstanceId(sw.type);
+      sw.id = nextId;
+      allSecondaryIds.add(sw.id);
+      continue;
+    }
+    Object.assign(mw.config, { ...sw.config, ...mw.config });
+    sw.config = mw.config;
+    usedOnSecondary.add(mw.id);
+  }
+
+  // Pass 2 (one-time migration only): pair legacy `sub-*` / unlinked same-type widgets with main.
+  // Never run on already-migrated configs, or separate instances (e.g. Notes A vs B) would merge after cross-deletion.
+  if (!migrateByType) return;
+  for (const sw of secondary) {
+    if (usedOnSecondary.has(sw.id)) continue;
+    const mw = main.find((m) => m.type === sw.type && !usedOnSecondary.has(m.id));
+    if (!mw) continue;
+    allSecondaryIds.delete(sw.id);
+    sw.id = mw.id;
+    allSecondaryIds.add(sw.id);
+    Object.assign(mw.config, { ...sw.config, ...mw.config });
+    sw.config = mw.config;
+    usedOnSecondary.add(mw.id);
+  }
+}
 
 function load(): DockConfig {
   try {
     if (existsSync(configPath)) {
-      const parsed = JSON.parse(readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")) as Partial<Omit<DockConfig, "version">> & { version?: number };
-      const loaded: DockConfig = { ...defaultConfig(), ...parsed, version: 2 };
+      const parsed = JSON.parse(readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")) as Partial<Omit<DockConfig, "version" | "multiMonitor">> & {
+        version?: number;
+        multiMonitor?: unknown;
+      };
+      const defaults = defaultConfig();
+      const loaded: DockConfig = { ...defaults, ...parsed, version: 2, multiMonitor: normalizeMultiMonitor(parsed.multiMonitor) };
+      loaded.widgets = sanitizeWidgets(parsed.widgets, defaults.widgets);
+      loaded.secondaryWidgets = sanitizeWidgets(parsed.secondaryWidgets, defaults.secondaryWidgets);
+      const migrateByType = parsed.widgetsLinked !== true;
+      linkSharedWidgets(loaded.widgets, loaded.secondaryWidgets, migrateByType);
+      loaded.widgetsLinked = true;
       // Before version 2 the height of a floating dock held its margins: the dock keeps its size.
       // It was never under 32 px: less would turn into 0, the taskbar's height.
       if ((parsed.version ?? 1) < 2 && loaded.barHeight && loaded.mode === "floating" && loaded.reserveSpace && !loaded.autoHide) loaded.barHeight = Math.max(32, loaded.barHeight - 2 * loaded.bottomMargin);

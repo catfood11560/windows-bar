@@ -1,8 +1,9 @@
 import { createApp, requestSingleInstance, type AppHandle, type ScreenInfo } from "@tarve/core";
 import appIcon from "../assets/icon.png";
 import { config, followsAppColor, onConfigSaved, reservesSpace, saveConfig } from "./config";
-import { startAutoHide } from "./dock/auto-hide";
+import { startAutoHide, registerAutoHideHandle, syncAutoHideForDock } from "./dock/auto-hide";
 import { DOCK_TITLE, DockView } from "./dock/Dock";
+import { disposeAllSecondaryDocks, disposeOrphanSecondaryWidgets, getLatestScreens, initSecondaryDocks, setSecondaryMaxFps, syncSecondaryDocks } from "./dock/secondary-docks";
 import { dockUi, placeTrayOverDock } from "./dock/state";
 import { surfaceChanged } from "./dock/surfaces";
 import { setGalleryOpener } from "./dock/widget-menu";
@@ -29,7 +30,7 @@ import { migrateAutostart, readAutostart, setAutostart } from "./services/autost
 import { exitApp } from "./services/exit";
 import { releaseTrayIcon } from "./services/taskbar-host";
 import { watchStalls } from "./services/stall-log";
-import { dockAlign, dockEdge, dockVertical, onTaskbarPrefsChange, watchTaskbarPrefs } from "./services/taskbar-prefs";
+import { dockAlign, dockEdge, dockVertical, multiMonitorActive, onTaskbarPrefsChange, watchTaskbarPrefs } from "./services/taskbar-prefs";
 import { checkNow, restartToUpdate, startUpdater, updateNow, updater } from "./services/updater";
 import { clearFlashing, launch, markFlashing, noteForeground, scheduleRefresh, windowGone, windowShown } from "./services/windows";
 import { ui, windowOverlapPx } from "./theme";
@@ -112,6 +113,7 @@ function openGallery(page: GalleryPage = "placed") {
     dockUi.editing = false;
     surfaceChanged();
     for (const w of allWidgets()) disposeWidget(PREVIEW_PREFIX + w.type);
+    disposeOrphanSecondaryWidgets();
     releaseGallery();
   });
 }
@@ -173,9 +175,14 @@ setWidgetApp(app);
  * that draws each frame of a 240 Hz display leaves none to its popups, its glass and the settings
  * window until its animation ends. Every other frame is theirs.
  */
-function pace() {
+function currentMaxFps(): number | null {
   const hz = refreshRate();
-  app.setMaxFps(hz > 120 ? hz / 2 : null);
+  return hz > 120 ? hz / 2 : null;
+}
+function pace() {
+  const fps = currentMaxFps();
+  app.setMaxFps(fps);
+  setSecondaryMaxFps(fps);
 }
 pace();
 app.onScreensChange(pace);
@@ -190,7 +197,9 @@ let relaunchArgs: string[] | undefined;
 // The app can close at any point of the start below (`--quit` as its window appears): what is left
 // of the start then fails on the closed app, so the taskbar is given back and the dock exits here.
 const shutdown = app.closed.then(() => {
+  closing = true;
   if (relaunchArgs) relaunch(relaunchArgs);
+  disposeAllSecondaryDocks();
   const dock = dockWindow;
   if (!dock) exitApp(0);
   dock.dispose();
@@ -242,11 +251,21 @@ const nativeOptions = () => ({
   align: dockAlign(),
   reserveSpace: reservesSpace(),
   hideNativeTaskbar: config.hideNativeTaskbar,
+  hideSecondaryTaskbars: multiMonitorActive(),
   bottomMargin: config.bottomMargin,
   barHeight: ui.dock.height,
   // Covers the 1–2 px frame line of the app above the strip.
   stripOverlap: windowOverlapPx(),
   edge: dockEdge(),
+});
+initSecondaryDocks({
+  app,
+  isClosing: () => closing,
+  getPrimaryDock: () => dockWindow,
+  getMaxFps: currentMaxFps,
+  nativeOptions,
+  openBarMenu,
+  registerAutoHideHandle,
 });
 // The foreground window's moves, coalesced: at most one check per 50 ms, and always one after the
 // last move, so the final size of an F11 or a game switching to full screen is never missed.
@@ -258,11 +277,11 @@ let movePending = false;
 let settleTimer: ReturnType<typeof setTimeout> | undefined;
 const settleFullscreen = () => {
   clearTimeout(settleTimer);
-  settleTimer = setTimeout(() => dockWindow?.checkFullscreen(), 300);
+  settleTimer = setTimeout(() => DockWindow.checkAllFullscreen(), 300);
 };
 const checkFullscreen = () => {
   settleFullscreen();
-  dockWindow?.checkFullscreen();
+  DockWindow.checkAllFullscreen();
 };
 const onForegroundMoved = () => {
   settleFullscreen();
@@ -270,7 +289,7 @@ const onForegroundMoved = () => {
     movePending = true;
     return;
   }
-  dockWindow?.checkFullscreen();
+  DockWindow.checkAllFullscreen();
   moveTimer = setTimeout(() => {
     moveTimer = undefined;
     if (!movePending) return;
@@ -339,10 +358,12 @@ await taskbarMeasured;
 // native window right away; nothing is polled.
 let applied = JSON.stringify(nativeOptions());
 const applyNative = () => {
-  const next = JSON.stringify(nativeOptions());
+  const opts = nativeOptions();
+  const next = JSON.stringify(opts);
   if (next === applied) return;
   applied = next;
-  dockWindow?.update(nativeOptions());
+  dockWindow?.update(opts);
+  syncSecondaryDocks(getLatestScreens());
 };
 dockWindow = DockWindow.attach(app, nativeOptions());
 // Started (or restarted by an update) under a full-screen app: no shell event comes until it changes.
@@ -354,6 +375,7 @@ const followScreen = () =>
     const screen = screens.find((s) => s.primary);
     const width = screen ? (dockVertical() ? screen.height : screen.width) / screen.scale : 0;
     if (width && Math.abs(dockRoom.screen - width) > 0.5) dockRoom.screen = width;
+    syncSecondaryDocks(screens);
   });
 followScreen();
 app.onScreensChange(followScreen);
@@ -376,7 +398,10 @@ await initWidgetPeek(app);
 await initMediaFlyout(app);
 await initChartPanel(app);
 
-onConfigSaved(applyNative);
+onConfigSaved(() => {
+  applyNative();
+  disposeOrphanSecondaryWidgets(false);
+});
 onTaskbarPrefsChange(applyNative);
 // The tray host lies over the dock as Explorer's tray over its taskbar (dock/state.ts).
 placeTrayOverDock();

@@ -1,4 +1,4 @@
-import { Row, Text, View } from "@tarve/core";
+import { Row, Text, View, type AppHandle } from "@tarve/core";
 import { openQuickSettings } from "../../native/desktop";
 import { DockWindow } from "../../native/dock-window";
 import { stepVolume, wheelNotchDelta } from "../../native/status";
@@ -83,6 +83,17 @@ function batteryTip() {
 /** The speaker's dock node, where the wheel changes the volume. */
 const volumeId = (instanceId: string) => `tray-volume:${instanceId}`;
 
+type WheelEventLike = { type: string; phase?: string; deltaY?: number };
+const wheelHandlers = new Set<(event: WheelEventLike) => void>();
+
+/** Forwards wheel events from a bar window to mounted tray-status widgets. */
+export function watchBarVolumeWheel(app: AppHandle): () => void {
+  return app.onEvent((event) => {
+    if (event.type !== "pointer" || event.phase !== "wheel" || !event.deltaY) return;
+    for (const fn of wheelHandlers) fn(event);
+  });
+}
+
 /** Network, volume and battery in one block, as Windows groups them; a click opens Quick Settings. */
 export default defineWidget({
   type: "tray-status",
@@ -98,22 +109,25 @@ export default defineWidget({
     let notches = 0;
     let off: (() => void) | null = null;
     let disposed = false;
+    const onWheel = (event: WheelEventLike) => {
+      if (event.type !== "pointer" || event.phase !== "wheel" || !event.deltaY) return;
+      const dock = DockWindow.forPoint()?.hwnd ?? DockWindow.handle();
+      if (!dock || !DockWindow.pointerOn(volumeId(ctx.instanceId))) return;
+      const delta = event.deltaY / wheelNotchDelta();
+      if (Math.sign(delta) !== Math.sign(notches)) notches = 0;
+      notches += delta;
+      // Wheel up (negative deltaY) raises the volume.
+      for (; Math.abs(notches) >= 1; notches -= Math.sign(notches)) stepVolume(dock, notches < 0);
+    };
+    wheelHandlers.add(onWheel);
     // The app handle is set right after the first render.
     queueMicrotask(() => {
       if (disposed) return;
-      off = ctx.app.onEvent((event) => {
-        if (event.type !== "pointer" || event.phase !== "wheel" || !event.deltaY) return;
-        const dock = DockWindow.handle();
-        if (!dock || !DockWindow.pointerOn(volumeId(ctx.instanceId))) return;
-        const delta = event.deltaY / wheelNotchDelta();
-        if (Math.sign(delta) !== Math.sign(notches)) notches = 0;
-        notches += delta;
-        // Wheel up (negative deltaY) raises the volume.
-        for (; Math.abs(notches) >= 1; notches -= Math.sign(notches)) stepVolume(dock, notches < 0);
-      });
+      off = ctx.app.onEvent(onWheel);
     });
     ctx.onDispose(() => {
       disposed = true;
+      wheelHandlers.delete(onWheel);
       off?.();
     });
     return {};

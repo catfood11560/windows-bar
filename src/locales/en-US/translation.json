@@ -15,7 +15,9 @@
     "search": "Search widgets",
     "nothingFound": "No widgets found. Try another name or category.",
     "onTheBarCount": "{{placed}} on the bar",
-    "barIsEmpty": "Your bar has no widgets. Pick some in Add."
+    "barIsEmpty": "Your bar has no widgets. Pick some in Add.",
+    "mainMonitor": "Main monitor",
+    "secondaryMonitors": "Secondary monitors"
   },
   "settings": {
     "automaticUpdatesWorkIn": "Automatic updates work in the version installed by the installer.",
@@ -77,6 +79,10 @@
     "showDesktopInBar": "Show desktop in the corner",
     "hideWindowsTaskbar": "Hide the Windows taskbar",
     "fullBarAlwaysHides": "The full bar always hides the Windows one.",
+    "multiMonitor": "Multiple monitors",
+    "multiMonitorDescription": "Show bars on secondary monitors with independent widget placement and shared widget settings.",
+    "multiMonitorAll": "All monitors",
+    "multiMonitorPrimary": "Main only",
     "fadePopups": "Fade in",
     "hoverEffect": "On hover",
     "effect": "Effect",
@@ -468,6 +474,7 @@
       "pinToDock": "Pin to dock",
       "openFileLocation": "Open file location",
       "endTask": "End task",
+      "endTaskAllMonitors": "End task (all displays)",
       "notOpen": "Not open",
       "closeWindows_one": "Close window",
       "closeWindows_other": "Close {{count}} windows",

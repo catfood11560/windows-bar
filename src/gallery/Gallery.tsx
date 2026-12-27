@@ -2,7 +2,9 @@ import { setDarkCards } from "../widgets/form";
 import { Column, Image, Pressable, Row, Scroll, Text, Theme, TitleBar, View, Window, darkTheme, store, type VNode } from "@tarve/core";
 import appIcon from "../../assets/icon.png";
 import { config } from "../config";
-import { dockUi } from "../dock/state";
+import { resetCurrentBar } from "../dock/bar-context";
+import { barTarget, dockUi, widgetsOf } from "../dock/state";
+import { setRenderScale } from "../native/shell-icon";
 import { t } from "../i18n";
 import { FluentGlyph } from "../menu/dock-menu";
 import { POPUP_FONT } from "../menu/popup";
@@ -31,7 +33,7 @@ const PAGES: Record<GalleryPage, { title: string; glyph: number; View: () => VNo
     title: t("gallery.onTheBar"),
     glyph: 0xe8fd,
     View: PlacedPage,
-    count: () => config.widgets.length,
+    count: () => widgetsOf(barTarget.value).length,
     end: () => <Button label={t("gallery.addWidget")} primary={taskbarPrefs.accent} onClick={() => setGalleryPage("add")} />,
   },
   add: { title: t("gallery.add"), glyph: 0xe710, View: AddPage, count: () => allWidgets().length, end: () => <WidgetSearch /> },
@@ -93,6 +95,8 @@ function NavGroup(props: { title: string; pages: GalleryPage[] }) {
 }
 
 export function GalleryView() {
+  setRenderScale(0);
+  resetCurrentBar();
   setDarkCards(true);
   const page = PAGES[gallery.page];
   const End = page.end;

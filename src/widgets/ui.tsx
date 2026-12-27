@@ -9,6 +9,7 @@ import { hidePeek } from "../menu/widget-peek";
 import { fullForm } from "./form";
 import { formatDatePicture } from "../native/locale-format";
 import { tileDragProps } from "../dock/state";
+import { currentBar } from "../dock/bar-context";
 
 import { t } from "../i18n";
 /**
@@ -94,11 +95,12 @@ export function Tile(props: {
     : compact
       ? compactTree(props.children)
       : props.children;
+  const barId = currentBar().barId;
   const tipProps = tip
     ? {
         id: tip.id,
-        onPointerMove: () => hoverTip(tip.id, tip.lines, true),
-        onPointerLeave: () => hoverTip(tip.id, tip.lines, false),
+        onPointerMove: () => hoverTip(tip.id, tip.lines, true, barId),
+        onPointerLeave: () => hoverTip(tip.id, tip.lines, false, barId),
       }
     : {};
   if (!props.onClick && !props.onContextMenu)
@@ -142,7 +144,7 @@ export function Tile(props: {
           height={compact ? compactTileWidth() : ui.tile.height}
           onClick={onClick}
           onContextMenu={props.onContextMenu}
-          onHover={tip ? (hovered) => hoverTip(tip.id, tip.lines, hovered) : undefined}
+          onHover={tip ? (hovered) => hoverTip(tip.id, tip.lines, hovered, barId) : undefined}
           drag={drag}
         />
         <HoverGlow radius={ui.tile.radius} />
@@ -813,6 +815,13 @@ export function pressLook(): Style {
 
 /** Where each sliding plate is, and which way it last went; `jump`: it appears there instead of going. */
 const plates = new Map<string, { key: string; at: number; forward: boolean; jump: boolean; hiddenAt: number }>();
+
+/** Drops sliding-plate state belonging to a disposed secondary bar. */
+export function disposeSlidingPlates(barId: string) {
+  if (barId === "primary") return;
+  const prefix = `${barId}:`;
+  for (const key of [...plates.keys()]) if (key.startsWith(prefix)) plates.delete(key);
+}
 /** Room past any row, which the plate's far side is measured from: it stays put when the row grows. */
 const PLATE_FIELD = 6000;
 

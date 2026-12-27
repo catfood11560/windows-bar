@@ -219,6 +219,17 @@ export function PositionPage() {
           disabled={full}
           onChange={(v) => set("hideNativeTaskbar", v)}
         />
+        <Setting label={t("settings.multiMonitor")} description={t("settings.multiMonitorDescription")}>
+          <Choice
+            value={config.multiMonitor}
+            options={[
+              { value: "system", label: t("settings.asWindows") },
+              { value: "all", label: t("settings.multiMonitorAll") },
+              { value: "primary", label: t("settings.multiMonitorPrimary") },
+            ]}
+            onChange={(v) => set("multiMonitor", v)}
+          />
+        </Setting>
         <ToggleSetting label={t("settings.showDesktopInBar")} checked={config.showDesktop} onChange={(v) => set("showDesktop", v)} />
       </Card>
       <Card title={t("settings.autoHide")}>
@@ -678,7 +689,7 @@ export function SystemPage() {
             label={t("settings.restore")}
             danger
             onClick={() => {
-              const { widgets: _widgets, autostart: _autostart, version: _version, ...defaults } = defaultConfig();
+              const { widgets: _widgets, secondaryWidgets: _secondaryWidgets, widgetsLinked: _widgetsLinked, autostart: _autostart, version: _version, ...defaults } = defaultConfig();
               Object.assign(config, defaults);
               saveConfig();
             }}

@@ -1,7 +1,7 @@
 import { ImageData, View, store, viewport, type AppHandle } from "@tarve/core";
 import { config, pearlDark } from "../config";
 import { dockUi } from "../dock/state";
-import { dockCovered } from "../services/poller";
+import { primaryDockCovered } from "../services/poller";
 import { ease, inside, type Body, type Pearl, type Raster, type Side } from "./crystal";
 
 /**
@@ -361,7 +361,7 @@ function wake() {
 
 /** The colours flow on (or back) by `by`; not on a bar put away or covered, where nobody sees them. */
 export function stirPearl(by: number) {
-  if (!shape || viewport().reducedMotion || dockUi.autoHidden || dockCovered()) return;
+  if (!shape || viewport().reducedMotion || dockUi.autoHidden || primaryDockCovered()) return;
   flow.to += by;
   wake();
 }

@@ -3,18 +3,19 @@ import { acquireBadges, badgeFor } from "../../services/badges";
 import { iconFor, withIcons } from "../../services/icons";
 import { glyph, showDockMenu, type DockMenuItem, updateDockMenu, type DockMenuSpec } from "../../menu/dock-menu";
 import { clickApp, hidePreview, hoverApp, dragOverApp } from "../../menu/window-preview";
-import { activateApp, closeApp, desktop, endTask, focusWindow, launch, openFileLocation, prettyName, windowsPoller, cycleApp, launchAsAdmin, minimizeApp, restoreApp, showWindowSystemMenu, activateWindowButton, type AppWindow, type RunningApp } from "../../services/windows";
-import { config, glassBar, lightBar } from "../../config";
+import { activateApp, appForBar, appsForBar, closeApp, desktop, endTask, endTaskAffectsOtherMonitors, focusWindow, launch, openFileLocation, prettyName, windowsPoller, cycleApp, launchAsAdmin, minimizeApp, restoreApp, showWindowSystemMenu, activateWindowButton, type AppWindow, type BarScope, type RunningApp } from "../../services/windows";
+import { config, glassBar, lightBar, type WidgetInstance } from "../../config";
+import { currentBar, type BarRole } from "../../dock/bar-context";
 import { accentMark, devicePx, litPlate, ui, veil, onWhite } from "../../theme";
 import { dockVertical, taskbarPrefs } from "../../services/taskbar-prefs";
 import { taskbarPins, unpinFromTaskbar, watchTaskbarPins, type TaskbarPin } from "../../services/taskbar-pins";
 import { progress, type ButtonProgress } from "../../services/taskbar-host";
 import { explorerStateFor } from "../../services/explorer-buttons";
-import { widgetDragProps } from "../../dock/state";
+import { widgetDragProps, widgetsOf } from "../../dock/state";
 import { stirPearl } from "../../glass/pearl";
 import { elastic, move } from "../../motion";
 import { AppLights, appLight, litAppPlate, markLook } from "../lights";
-import { HitReach, SlidingPlate, axisBox, iconLook, pressLook, windowsHighlight, windowsHoverPlate } from "../ui";
+import { HitReach, SlidingPlate, axisBox, disposeSlidingPlates, iconLook, pressLook, windowsHighlight, windowsHoverPlate } from "../ui";
 import { MAGNIFIED, appRoom, dockIndex, dockMetrics, magnifyBitmap, magnifying, magnifyStyles, setAppCount, spreading } from "../magnify";
 import { defineWidget } from "../types";
 import { dropFilesOn } from "../../native/drop-target";
@@ -29,7 +30,8 @@ import { t as tr } from "../../i18n";
 /** The last mouse press on the dock: its button and the Shift/Ctrl state Tarve reports with it (pointerEvents). */
 let lastPress: { button: number; shift: boolean; ctrl: boolean; at: number } | null = null;
 /** Each Apps instance's buttons, for the middle click (released over one of them). */
-const middleTargets = new Map<string, { id: string; launch: string }[]>();
+const middleTargets = new Map<string, { barId: string; role: BarRole; instanceId: string; items: { id: string; launch: string }[] }>();
+let menuSeq = 0;
 let pressWatchers = 0;
 let stopPresses: (() => void) | null = null;
 
@@ -39,26 +41,32 @@ function pressWith(button: number) {
   return p && p.button === button && Date.now() - p.at < 5000 ? p : null;
 }
 
+/** Follows a bar window's mouse presses (Shift/Ctrl modified clicks and middle-click launch). */
+export function watchBarPresses(app: AppHandle): () => void {
+  return app.onEvent((event) => {
+    if (event.type !== "pointer" || event.phase === "wheel") return;
+    if (event.phase === "down") {
+      lastPress = { button: event.button ?? 0, shift: event.shiftKey, ctrl: event.ctrlKey, at: Date.now() };
+      return;
+    }
+    // Middle button released over an app's button: a new instance, as on the taskbar.
+    if (event.button !== 1 || !pressWith(1)) return;
+    const activeBarId = DockWindow.forPoint()?.barId;
+    for (const entry of middleTargets.values()) {
+      if (activeBarId && entry.barId !== activeBarId) continue;
+      if (!widgetsOf(entry.role).some((w) => w.id === entry.instanceId)) continue;
+      const target = entry.items.find((t) => DockWindow.pointerOn(t.id, entry.barId));
+      if (!target) continue;
+      hidePreview(true);
+      launch(target.launch);
+      return;
+    }
+  });
+}
+
 /** Follows the dock's mouse presses while an Apps widget is shown (one listener for all of them). */
 function watchPresses(app: AppHandle): () => void {
-  if (pressWatchers++ === 0) {
-    stopPresses = app.onEvent((event) => {
-      if (event.type !== "pointer" || event.phase === "wheel") return;
-      if (event.phase === "down") {
-        lastPress = { button: event.button ?? 0, shift: event.shiftKey, ctrl: event.ctrlKey, at: Date.now() };
-        return;
-      }
-      // Middle button released over an app's button: a new instance, as on the taskbar.
-      if (event.button !== 1 || !pressWith(1)) return;
-      for (const items of middleTargets.values()) {
-        const target = items.find((t) => DockWindow.pointerOn(t.id));
-        if (!target) continue;
-        hidePreview(true);
-        launch(target.launch);
-        return;
-      }
-    });
-  }
+  if (pressWatchers++ === 0) stopPresses = watchBarPresses(app);
   return () => {
     if (--pressWatchers === 0) {
       stopPresses?.();
@@ -69,19 +77,28 @@ function watchPresses(app: AppHandle): () => void {
 
 let dragTimer: ReturnType<typeof setTimeout> | undefined;
 
+/** Releases per-bar Apps state when a secondary bar is disposed. */
+export function disposeAppBarState(barId: string) {
+  if (barId === "primary") return;
+  const prefix = `${barId}:`;
+  for (const key of [...fronts.keys()]) if (key.startsWith(prefix)) fronts.delete(key);
+  for (const key of [...middleTargets.keys()]) if (key.startsWith(prefix)) middleTargets.delete(key);
+  disposeSlidingPlates(barId);
+}
+
 /**
  * Files dragged over a button, as on the taskbar: once they rest there for the system hover time
  * (SPI_GETMOUSEHOVERTIME, what Explorer waits), the app's most recent window comes forward so the
  * files can be dropped into it; an app with several windows opens its thumbnails instead, and the
  * files go on to one of them. Never minimizes, unlike a click.
  */
-function dragHoverApp(key: string, hovered: boolean) {
+function dragHoverApp(key: string, hovered: boolean, scope?: BarScope) {
   clearTimeout(dragTimer);
-  if (!hovered) return dragOverApp(key, false);
+  if (!hovered) return dragOverApp(key, false, scope);
   dragTimer = setTimeout(() => {
-    const app = desktop.apps.find((a) => a.key === key);
+    const app = appForBar(key, scope);
     if (!app?.windows.length) return;
-    if (app.windows.length > 1) return dragOverApp(key, true);
+    if (app.windows.length > 1) return dragOverApp(key, true, scope);
     const minimized = new Set(app.windows.filter((w) => w.minimized).map((w) => w.hwnd));
     const target = app.recent.find((h) => !minimized.has(h)) ?? app.recent[0];
     if (target) focusWindow(target as never);
@@ -89,9 +106,9 @@ function dragHoverApp(key: string, hovered: boolean) {
 }
 
 /** Files dropped on a button open with that app: the shell drop handler of its pin, .lnk or program. */
-function dropOnApp(item: Item, paths: string[]) {
+function dropOnApp(item: Item, paths: string[], scope?: BarScope) {
   clearTimeout(dragTimer);
-  dragOverApp(item.key, false);
+  dragOverApp(item.key, false, scope);
   // After Tarve's own Drop has returned to the drag source.
   setTimeout(() => {
     if (!dropFilesOn(item.launch, paths, cursorPos())) console.error("[apps] O app não aceitou os arquivos", item.launch);
@@ -300,21 +317,21 @@ const starting = store<Record<string, boolean>>({});
 /** An app that opens no window (or one already in the tray) stops hopping. */
 const STARTING_MS = 6000;
 
-function start(item: Item) {
+function start(item: Item, scope: BarScope) {
   if (elastic() && !item.running && !starting[item.key]) {
     starting[item.key] = true;
     setTimeout(() => delete starting[item.key], STARTING_MS);
   }
-  activateApp(item.key, item.launch);
+  activateApp(item.key, item.launch, scope);
 }
 
 /** The app last in front, per Apps widget. */
 const fronts = new Map<string, { key: string; at: number }>();
-/** Another app in front sends the pearl's colours its way. */
-function noteFront(id: string, key: string, at: number) {
+/** Another app in front sends the pearl's colours its way (primary bar only). */
+function noteFront(id: string, key: string, at: number, barId: string) {
   const was = fronts.get(id);
   fronts.set(id, { key, at });
-  if (was && was.key !== key) stirPearl(at > was.at ? 0.35 : -0.35);
+  if (barId === "primary" && was && was.key !== key) stirPearl(at > was.at ? 0.35 : -0.35);
 }
 
 const iconPath = (item: Item) => item.pin?.path ?? item.exe;
@@ -408,8 +425,10 @@ function indicatorBottom() {
 
 function AppIcon(props: {
   item: Item;
+  scope: BarScope;
   /** Place in the dock's Start + Apps group, for the macOS magnification. */
   dockIndex: number;
+  magnifyRowId: string;
   onClick: () => void;
   onContextMenu: () => void;
   /** Drag sideways to reorder (appDragProps), and where a dragged button lands on this one. */
@@ -419,24 +438,24 @@ function AppIcon(props: {
   /** The row's own plate marks the app in front (SlidingPlate). */
   slides: boolean;
 }) {
-  const { item } = props;
+  const { item, scope } = props;
   // 1:1 at rest; while magnified, the bitmap of the largest size the icon reaches, only scaled down.
   // A pin shows its shortcut's icon, as the taskbar does (it can differ from the program's).
   const magnified = magnifying();
-  const icon = iconFor(iconPath(item), magnifyBitmap("dock", props.dockIndex, dockMetrics()), magnified);
-  const magnify = magnifyStyles("dock", props.dockIndex, dockMetrics());
+  const icon = iconFor(iconPath(item), magnifyBitmap(props.magnifyRowId, props.dockIndex, dockMetrics()), magnified);
+  const magnify = magnifyStyles(props.magnifyRowId, props.dockIndex, dockMetrics());
   // Several windows: the list of them opens, as on the Windows taskbar.
   const onClick = () => {
-    if (modifiedClick(item)) return;
-    if (!clickApp(item.key)) props.onClick();
+    if (modifiedClick(item, scope)) return;
+    if (!clickApp(item.key, scope)) props.onClick();
   };
   const onContextMenu = () => {
     hidePreview(true);
     props.onContextMenu();
   };
-  const id = "app:" + item.key;
+  const id = scope.instanceId ? `app:${scope.instanceId}:${item.key}` : "app:" + item.key;
   // No preview while a button is being dragged to a new place.
-  const onHover = (hovered: boolean) => hoverApp(item.key, hovered && !appDrag.source);
+  const onHover = (hovered: boolean) => hoverApp(item.key, hovered && !appDrag.source, 0, scope);
   const attentionPlate = item.attention ? attentionLook().plate : null;
   const inFront = item.active && item.running;
   const light = inFront && !item.attention ? appLight(iconPath(item)) : null;
@@ -487,9 +506,9 @@ function AppIcon(props: {
       onContextMenu={onContextMenu}
       onHover={onHover}
       {...props.drag}
-      onFileDragEnter={() => dragHoverApp(item.key, true)}
-      onFileDragLeave={() => dragHoverApp(item.key, false)}
-      onFileDrop={(event) => dropOnApp(item, event.paths)}
+      onFileDragEnter={() => dragHoverApp(item.key, true, scope)}
+      onFileDragLeave={() => dragHoverApp(item.key, false, scope)}
+      onFileDrop={(event) => dropOnApp(item, event.paths, scope)}
       style={{
         position: "relative",
         ...axisBox(ui.app.slot, ui.tile.height),
@@ -577,11 +596,11 @@ interface DockPin {
  * The taskbar's overflow button: apps without room on the bar sit behind "•••", in a flyout
  * grid, as Windows 11 does when the taskbar fills up.
  */
-function OverflowButton(props: { instanceId: string; items: Item[]; dockIndex: number; onContextMenu: (item: Item) => void }) {
-  const magnify = magnifyStyles("dock", props.dockIndex, dockMetrics());
+function OverflowButton(props: { instanceId: string; scope: BarScope; items: Item[]; dockIndex: number; magnifyRowId: string; onContextMenu: (item: Item) => void }) {
+  const magnify = magnifyStyles(props.magnifyRowId, props.dockIndex, dockMetrics());
   const open = () => {
     hidePreview(true);
-    const menuId = `apps-overflow:${props.instanceId}`;
+    const menuId = `apps-overflow:${props.scope.barId ?? "primary"}:${props.instanceId}:${++menuSeq}`;
     const spec = (): DockMenuSpec =>
       withIcons(
         () => ({
@@ -594,7 +613,7 @@ function OverflowButton(props: { instanceId: string; items: Item[]; dockIndex: n
               return {
                 label: item.name,
                 icon: icon ? { image: icon } : glyph.window,
-                onSelect: () => activateApp(item.key, item.launch),
+                onSelect: () => activateApp(item.key, item.launch, props.scope),
                 onContextMenu: () => props.onContextMenu(item),
               };
             }),
@@ -648,22 +667,22 @@ interface Button {
  * narrow and then overflow behind "•••". Apps that are not running keep an icon-only button. A
  * side-edge column has no room for labels: it always combines.
  */
-function layoutButtons(instanceId: string, items: Item[]) {
-  const glom = taskbarPrefs.glom;
+function layoutButtons(instanceId: string, items: Item[], barApps: readonly RunningApp[], barId: string, list: readonly WidgetInstance[], role: BarRole) {
+  const glom = role === "secondary" ? taskbarPrefs.mmGlom : taskbarPrefs.glom;
   const combined = (): { visible: Button[]; overflow: Item[]; slots: number[] } => {
-    const room = appRoom(instanceId, items.length);
+    const room = appRoom(instanceId, items.length, barId, list);
     const overflow = items.length > room ? items.slice(Math.max(0, room - 1)) : [];
     const shown = overflow.length ? items.slice(0, Math.max(0, room - 1)) : items;
     return { visible: shown.map((item) => ({ item })), overflow, slots: shown.map(() => 1) };
   };
   if (glom === 0 || dockVertical()) return combined();
   const buttons: Button[] = items.flatMap((item): Button[] => {
-    const wins = item.running ? (desktop.apps.find((a) => a.key === item.key)?.windows ?? []) : [];
+    const wins = item.running ? (barApps.find((a) => a.key === item.key)?.windows ?? []) : [];
     return wins.length ? wins.map((win) => ({ item, win })) : [{ item }];
   });
   const labelled = buttons.filter((b) => b.win).length;
   const icons = buttons.length - labelled;
-  const room = appRoom(instanceId, icons + labelled * LABEL_MAX);
+  const room = appRoom(instanceId, icons + labelled * LABEL_MAX, barId, list);
   const per = labelled ? Math.min(LABEL_MAX, Math.floor((room - icons) / labelled)) : LABEL_MAX;
   if (per >= LABEL_MIN) return { visible: buttons, overflow: [] as Item[], slots: buttons.map((b) => (b.win ? per : 1)) };
   if (glom === 1) return combined();
@@ -691,12 +710,13 @@ function layoutButtons(instanceId: string, items: Item[]) {
 function WindowButton(props: {
   item: Item;
   win: AppWindow;
+  scope: BarScope;
   slots: number;
   onContextMenu: () => void;
   drag: ReturnType<typeof appDragProps>;
       shift: number;
 }) {
-  const { item, win } = props;
+  const { item, win, scope } = props;
   const icon = iconFor(item.pin?.path ?? item.exe, ui.app.icon);
   const hwnd = Number(win.hwnd);
   const active = desktop.activeHwnd === hwnd && !win.minimized;
@@ -705,7 +725,7 @@ function WindowButton(props: {
   const width = props.slots * ui.app.slot;
   const inset = (ui.app.slot - ui.app.plate) / 2;
   const onClick = () => {
-    if (modifiedClick(item)) return;
+    if (modifiedClick(item, scope)) return;
     hidePreview(true);
     activateWindowButton(win.hwnd);
   };
@@ -718,9 +738,9 @@ function WindowButton(props: {
     }
     props.onContextMenu();
   };
-  const id = "win:" + hwnd;
+  const id = scope.instanceId ? `win:${scope.instanceId}:${hwnd}` : "win:" + hwnd;
   // It previews its window alone; none while a button is being dragged to a new place.
-  const onHover = (hovered: boolean) => hoverApp(item.key, hovered && !appDrag.source, hwnd);
+  const onHover = (hovered: boolean) => hoverApp(item.key, hovered && !appDrag.source, hwnd, scope);
   const look = iconPress(item);
   const light = active && !attention ? appLight(iconPath(item)) : null;
   const box = { position: "absolute", top: -ui.app.plateOut, left: inset, width: width - inset * 2, height: ui.tile.height + 2 * ui.app.plateOut, radius: devicePx(8) } as const;
@@ -837,22 +857,22 @@ function jumpIcon(path: string, index: number | null): ImageRgbaSource | string 
  */
 const appDrag = store({ instance: "", source: "", over: "" });
 
-function appDragProps(instance: string, item: Item, onMove: (source: string, target: string) => void) {
+function appDragProps(scopeKey: string, instanceId: string, role: BarRole, item: Item, onMove: (source: string, target: string) => void) {
   const key = item.orderKey;
   // The buttons cover this widget's slot and the innermost drop target takes a drop, so a widget
   // dragged along the dock lands here as on the slot (dock/state.ts).
-  const widget = widgetDragProps(instance);
+  const widget = widgetDragProps(instanceId, undefined, role);
   return {
     draggable: true,
     dropTarget: true,
     onDragStart: () => {
       hidePreview(true);
       clearTimeout(dragTimer);
-      appDrag.instance = instance;
+      appDrag.instance = scopeKey;
       appDrag.source = key;
     },
     onDragEnter: (source: string) => {
-      if (appDrag.source && appDrag.instance === instance) appDrag.over = key;
+      if (appDrag.source && appDrag.instance === scopeKey) appDrag.over = key;
       else widget.onDragEnter(source);
     },
     // Leaving a button keeps it as the target: past the last (or first) one the dragged button
@@ -860,7 +880,7 @@ function appDragProps(instance: string, item: Item, onMove: (source: string, tar
     // widget is let go, and the button entered next (Tarve sends the leave first) takes it again.
     onDragLeave: widget.onDragLeave,
     onDrop: (event: { source: string }) => {
-      const source = appDrag.instance === instance ? appDrag.source : "";
+      const source = appDrag.instance === scopeKey ? appDrag.source : "";
       // Cleared first: the new order renders with no slide left to ease back.
       appDrag.instance = "";
       appDrag.source = "";
@@ -871,7 +891,7 @@ function appDragProps(instance: string, item: Item, onMove: (source: string, tar
     onDragEnd: () => {
       // Not dropped on a button (released past the end of the group): it lands where it was
       // shown, if still on the bar; released off the bar, it goes back, as on the taskbar.
-      const source = appDrag.instance === instance ? appDrag.source : "";
+      const source = appDrag.instance === scopeKey ? appDrag.source : "";
       const over = appDrag.over;
       appDrag.instance = "";
       appDrag.source = "";
@@ -948,6 +968,49 @@ function applyOrder(items: Item[], order: readonly string[] | undefined): Item[]
   return items.map((i) => (rank.has(i.orderKey) ? known[next++]! : i));
 }
 
+function trimOrderPreservingVisible(merged: string[], visibleKeys: readonly string[], max = 200): string[] {
+  if (merged.length <= max) return merged;
+  const visible = new Set(visibleKeys);
+  const out = [...merged];
+  for (let i = out.length - 1; i >= 0 && out.length > max; i--) {
+    if (!visible.has(out[i]!)) out.splice(i, 1);
+  }
+  return out.slice(0, max);
+}
+
+/**
+ * Reorders `source` relative to `target` inside the shared `oldOrder`, using `visibleKeys` only
+ * for drag direction and to place newly seen keys without scrambling hidden/other-monitor apps.
+ */
+export function reorderKeys(visibleKeys: readonly string[], oldOrder: readonly string[], source: string, target: string): string[] {
+  const from = visibleKeys.indexOf(source);
+  const to = visibleKeys.indexOf(target);
+  if (from < 0 || to < 0 || from === to) return [...oldOrder].slice(0, 200);
+  const merged = [...oldOrder];
+  const present = new Set(merged);
+  for (let i = 0; i < visibleKeys.length; i++) {
+    const key = visibleKeys[i]!;
+    if (present.has(key)) continue;
+    let insertAt = merged.length;
+    for (let j = i + 1; j < visibleKeys.length; j++) {
+      const idx = merged.indexOf(visibleKeys[j]!);
+      if (idx >= 0) {
+        insertAt = idx;
+        break;
+      }
+    }
+    merged.splice(insertAt, 0, key);
+    present.add(key);
+  }
+  const srcIdx = merged.indexOf(source);
+  if (srcIdx < 0) return trimOrderPreservingVisible(merged, visibleKeys);
+  merged.splice(srcIdx, 1);
+  const tgtIdx = merged.indexOf(target);
+  if (tgtIdx < 0) return trimOrderPreservingVisible([...merged, source], visibleKeys);
+  merged.splice(from < to ? tgtIdx + 1 : tgtIdx, 0, source);
+  return trimOrderPreservingVisible(merged, visibleKeys);
+}
+
 
 
 
@@ -972,7 +1035,10 @@ export default defineWidget({
     ctx.onDispose(() => {
       disposed = true;
       unwatch?.();
-      middleTargets.delete(ctx.instanceId);
+      const suffix = `:${ctx.instanceId}`;
+      for (const key of [...middleTargets.keys()]) {
+        if (key === ctx.instanceId || key.endsWith(suffix)) middleTargets.delete(key);
+      }
     });
     return {};
   },
@@ -985,14 +1051,19 @@ export default defineWidget({
     ];
   },
   View({ ctx }) {
+    const bar = currentBar();
+    const scope: BarScope = { role: bar.role, monitorKey: bar.monitorKey, barId: bar.barId, instanceId: ctx.instanceId };
+    const barApps = appsForBar(bar.role, bar.monitorKey);
+    const magnifyRowId = bar.barId === "primary" ? "dock" : bar.barId;
+    const scopeKey = `${bar.barId}:${ctx.instanceId}`;
     // Pins come from the Windows taskbar itself (same apps, same order); pin, unpin and reorder there.
-    const running = new Map(desktop.apps.map((a) => [a.key, a]));
+    const running = new Map(barApps.map((a) => [a.key, a]));
     const attention = (key: string) => !!running.get(key)?.windows.some((w) => desktop.flashing.includes(w.hwnd as unknown as number));
     const hwnds = (app: RunningApp | undefined) => app?.windows.map((w) => Number(w.hwnd)) ?? [];
     const items: Item[] = [];
     for (const pin of taskbarPins.items) {
       // As the taskbar matches a pin: by AppUserModelID, else (windows that set none) by program.
-      const app = running.get(pin.key) ?? desktop.apps.find((a) => !a.explicitId && a.program === pin.program);
+      const app = running.get(pin.key) ?? barApps.find((a) => !a.explicitId && a.program === pin.program);
       const key = app?.key ?? pin.key;
       if (items.some((i) => i.key === key)) continue;
       items.push({
@@ -1016,8 +1087,8 @@ export default defineWidget({
       // A dock pin kept under its program's path takes that program's windows whatever ID they carry.
       const app =
         running.get(pin.key) ??
-        desktop.apps.find((a) => !a.explicitId && a.program === pin.program) ??
-        (pin.key.startsWith("shell:appsfolder\\") ? undefined : desktop.apps.find((a) => a.program === pin.program));
+        barApps.find((a) => !a.explicitId && a.program === pin.program) ??
+        (pin.key.startsWith("shell:appsfolder\\") ? undefined : barApps.find((a) => a.program === pin.program));
       const key = app?.key ?? pin.key;
       if (items.some((i) => i.key === key)) continue;
       items.push({
@@ -1035,7 +1106,7 @@ export default defineWidget({
         attention: attention(key),
       });
     }
-    for (const app of desktop.apps) {
+    for (const app of barApps) {
       if (ctx.config.showUnpinned === false) break;
       if (items.some((i) => i.key === app.key)) continue;
       items.push({
@@ -1058,28 +1129,30 @@ export default defineWidget({
     const ordered = applyOrder(items, ctx.config.order as string[] | undefined);
     const moveApp = (source: string, target: string) => {
       const keys = ordered.map((i) => i.orderKey);
-      const from = keys.indexOf(source);
-      const to = keys.indexOf(target);
-      if (from < 0 || to < 0 || from === to) return;
-      keys.splice(to, 0, keys.splice(from, 1)[0]!);
-      // Apps closed now keep their remembered place for when they open again.
       const old = (ctx.config.order as string[] | undefined) ?? [];
-      ctx.config.order = [...keys, ...old.filter((k) => !keys.includes(k))].slice(0, 200);
+      const next = reorderKeys(keys, old, source, target);
+      if (next.length === old.length && next.every((k, i) => k === old[i])) return;
+      ctx.config.order = next;
       ctx.save();
     };
-    const { visible, overflow, slots } = layoutButtons(ctx.instanceId, ordered);
+    const { visible, overflow, slots } = layoutButtons(ctx.instanceId, ordered, barApps, bar.barId, bar.widgets, bar.role);
     // Slot offsets along the group, for the magnification and the group's room.
     const offsets = slots.map((_, i) => slots.slice(0, i).reduce((a, b) => a + b, 0));
     // While a button is dragged, the looks slide to show the order it would leave.
-    const shifts = appShifts(ctx.instanceId, visible.map((b) => b.item.orderKey), slots);
+    const shifts = appShifts(scopeKey, visible.map((b) => b.item.orderKey), slots);
     const used = slots.reduce((a, b) => a + b, 0);
-    setAppCount(ctx.instanceId, used + (overflow.length ? 1 : 0));
-    middleTargets.set(
-      ctx.instanceId,
-      visible.map(({ item, win }) => ({ id: win ? "win:" + Number(win.hwnd) : "app:" + item.key, launch: item.launch })),
-    );
+    setAppCount(ctx.instanceId, used + (overflow.length ? 1 : 0), bar.barId);
+    middleTargets.set(scopeKey, {
+      barId: bar.barId,
+      role: bar.role,
+      instanceId: ctx.instanceId,
+      items: visible.map(({ item, win }) => ({
+        id: win ? `win:${ctx.instanceId}:${Number(win.hwnd)}` : `app:${ctx.instanceId}:${item.key}`,
+        launch: item.launch,
+      })),
+    });
     const pinToDock = (item: Item) => {
-      const app = desktop.apps.find((a) => a.key === item.key);
+      const app = barApps.find((a) => a.key === item.key);
       if (!app || dockPins.some((p) => p.key === app.key)) return;
       dockPins.push({ path: app.exe, key: app.key, program: app.program, name: app.name });
       ctx.save();
@@ -1091,14 +1164,15 @@ export default defineWidget({
     };
     // The entries the Windows taskbar offers, in the dock's own menu above the icon.
     const showMenu = (item: Item) => {
-      const windows = desktop.apps.find((a) => a.key === item.key)?.windows ?? [];
+      const windows = barApps.find((a) => a.key === item.key)?.windows ?? [];
+      const targetHwnds = windows.map((w) => w.hwnd);
       // Shift+right-click, as on the taskbar: one window shows its own system menu; a group gets
       // the taskbar's group menu (restore, minimize or close all its windows).
       if (pressWith(2)?.shift && windows.length) {
         const at = cursorPos();
-        if (showWindowSystemMenu(item.key, at.x, at.y)) return;
+        if (showWindowSystemMenu(item.key, at.x, at.y, scope)) return;
         if (windows.length > 1) {
-          const groupId = `windows:${item.key}`;
+          const groupId = `windows:${bar.barId}:${item.key}:${++menuSeq}`;
           const group = (): DockMenuSpec =>
             withIcons(
               () => ({
@@ -1108,10 +1182,10 @@ export default defineWidget({
                 image: iconFor(item.exe, 28),
                 sections: [
                   [
-                    { label: tr("widgets.apps.restoreAllWindows"), icon: glyph.window, onSelect: () => restoreApp(item.key) },
-                    { label: tr("widgets.apps.minimizeAllWindows"), icon: glyph.window, onSelect: () => minimizeApp(item.key) },
+                    { label: tr("widgets.apps.restoreAllWindows"), icon: glyph.window, onSelect: () => restoreApp(item.key, targetHwnds) },
+                    { label: tr("widgets.apps.minimizeAllWindows"), icon: glyph.window, onSelect: () => minimizeApp(item.key, targetHwnds) },
                   ],
-                  [{ label: tr("widgets.apps.closeAllWindows"), icon: "x", danger: true, onSelect: () => closeApp(item.key) }],
+                  [{ label: tr("widgets.apps.closeAllWindows"), icon: "x", danger: true, onSelect: () => closeApp(item.key, targetHwnds) }],
                 ],
               }),
               () => updateDockMenu(groupId, group),
@@ -1140,21 +1214,33 @@ export default defineWidget({
         ? [
             // Settings > System > For developers > End task: above "Close", as on the taskbar.
             ...(taskbarPrefs.endTask
-              ? [{ label: tr("widgets.apps.endTask"), icon: glyph.endTask, danger: true, onSelect: () => endTask(item.key) }]
+              ? [
+                  (() => {
+                    const affectsOthers = endTaskAffectsOtherMonitors(item.key, targetHwnds);
+                    return {
+                      label: affectsOthers ? tr("widgets.apps.endTaskAllMonitors") : tr("widgets.apps.endTask"),
+                      icon: glyph.endTask,
+                      danger: true,
+                      onSelect: () => {
+                        if (!endTask(item.key, targetHwnds, affectsOthers)) setTimeout(() => showMenu(item), 0);
+                      },
+                    };
+                  })(),
+                ]
               : []),
             {
               // The taskbar's wording: "Close window", or "Close all windows" for a group.
               label: windows.length > 1 ? tr("widgets.apps.closeAllWindows") : tr("widgets.apps.closeWindows", { count: 1 }),
               icon: "x",
               danger: true,
-              onSelect: () => closeApp(item.key),
+              onSelect: () => closeApp(item.key, targetHwnds),
             },
           ]
         : [];
       // The app's jump list (pinned, recent/frequent, its own categories, tasks) above the app's
       // entries, as on the taskbar; pinning an item redraws the open menu in place.
       const appId = jumpAppId(item, windows);
-      const menuId = `jump:${item.key}`;
+      const menuId = `jump:${bar.barId}:${item.key}:${++menuSeq}`;
       let categories = readJumpList(appId);
       const spec = (): DockMenuSpec =>
         withIcons(() => {
@@ -1177,12 +1263,12 @@ export default defineWidget({
     // The bar of light always has it: its light lies behind the other icons.
     const slides = (elastic() || lightBar()) && !dockVertical() && !spreading() && !appDrag.source && visible.every((b) => !b.win);
     const front = visible.findIndex(({ item }) => item.active && item.running && !item.attention);
-    if (front >= 0) noteFront(ctx.instanceId, visible[front]!.item.key, front);
+    if (front >= 0) noteFront(scopeKey, visible[front]!.item.key, front, bar.barId);
     return (
       <View style={{ position: "relative", direction: dockVertical() ? "column" : "row", ...(dockVertical() ? { width: ui.tile.height } : { height: ui.tile.height }), align: "center", gap: 0, shrink: 0 }}>
         {slides ? (
           <SlidingPlate
-            id={ctx.instanceId}
+            id={scopeKey}
             selected={front < 0 ? null : { key: visible[front]!.item.key, at: front }}
             slot={ui.app.slot}
             plate={ui.app.plate}
@@ -1195,22 +1281,24 @@ export default defineWidget({
         ) : null}
         {visible.map(({ item, win }, index) =>
           win ? (
-            <WindowButton key={"win:" + Number(win.hwnd)} item={item} win={win} slots={slots[index]!} onContextMenu={() => showMenu(item)} drag={appDragProps(ctx.instanceId, item, moveApp)} shift={shifts[index]!} />
+            <WindowButton key={"win:" + Number(win.hwnd)} item={item} win={win} scope={scope} slots={slots[index]!} onContextMenu={() => showMenu(item)} drag={appDragProps(scopeKey, ctx.instanceId, bar.role, item, moveApp)} shift={shifts[index]!} />
           ) : (
           <AppIcon
             key={item.key}
             item={item}
-            dockIndex={dockIndex(ctx.instanceId, offsets[index]!)}
-            onClick={() => start(item)}
+            scope={scope}
+            dockIndex={dockIndex(ctx.instanceId, offsets[index]!, bar.widgets, bar.barId)}
+            magnifyRowId={magnifyRowId}
+            onClick={() => start(item, scope)}
             onContextMenu={() => showMenu(item)}
-              drag={appDragProps(ctx.instanceId, item, moveApp)}
+              drag={appDragProps(scopeKey, ctx.instanceId, bar.role, item, moveApp)}
             shift={shifts[index]!}
             slides={slides}
           />
           ),
         )}
         {overflow.length ? (
-          <OverflowButton instanceId={ctx.instanceId} items={overflow} dockIndex={dockIndex(ctx.instanceId, used)} onContextMenu={showMenu} />
+          <OverflowButton instanceId={ctx.instanceId} scope={scope} items={overflow} dockIndex={dockIndex(ctx.instanceId, used, bar.widgets, bar.barId)} magnifyRowId={magnifyRowId} onContextMenu={showMenu} />
         ) : null}
       </View>
     );
@@ -1220,20 +1308,21 @@ export default defineWidget({
  * A left click with Shift/Ctrl, as on the taskbar: Shift = new instance, Ctrl+Shift = as administrator
  * (the "runas" verb), Ctrl = the app's next window. False for a plain click.
  */
-function modifiedClick(item: Item): boolean {
+function modifiedClick(item: Item, scope: BarScope): boolean {
   const press = pressWith(0);
   if (!press || !(press.shift || press.ctrl)) return false;
   hidePreview(true);
   if (press.shift && press.ctrl) launchAsAdmin(item.launch);
   else if (press.shift) launch(item.launch);
-  else cycleApp(item.key, item.launch);
+  else cycleApp(item.key, item.launch, scope);
   return true;
 }
-/** The pointer is on the dock's window (the bar), in physical screen px. */
+/** The pointer is on any live dock window (the bar), in physical screen px. */
 function pointerOnDock(): boolean {
-  const hwnd = DockWindow.handle();
-  if (!hwnd) return false;
-  const r = windowRect(hwnd);
   const p = cursorPos();
-  return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+  for (const hwnd of DockWindow.handles()) {
+    const r = windowRect(hwnd);
+    if (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) return true;
+  }
+  return false;
 }

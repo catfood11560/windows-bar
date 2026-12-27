@@ -18,7 +18,9 @@ import {
 import { popupSystemMenu } from "../native/system-menu";
 import { readUserValue } from "../native/shell-item";
 import { iconFor } from "../services/icons";
-import { desktop, focusWindow, scheduleRefresh } from "../services/windows";
+import { appForBar, appsForBar, focusWindow, scheduleRefresh, type BarScope } from "../services/windows";
+import { resetCurrentBar, type BarRole } from "../dock/bar-context";
+import { setRenderScale } from "../native/shell-icon";
 import { ui, veil, onWhite } from "../theme";
 import { thumbBars, thumbButtonImage, type ThumbBar, type ThumbButton } from "../services/taskbar-host";
 import { clickThumbButton, windowAlive } from "../native/tray-host";
@@ -121,6 +123,11 @@ const preview = store({
   key: "",
   /** The one window shown, for an uncombined button (0: all of the app's windows). */
   only: 0,
+  /** Bar scope that opened this preview (used to keep monitor filtering in sync). */
+  role: "main" as BarRole,
+  monitorKey: null as string | null,
+  barId: "primary",
+  instanceId: "",
   /** Thumbnail width per card, in logical px. */
   widths: [] as number[],
   list: false,
@@ -168,7 +175,11 @@ let shown = false;
 const PREPARE_AHEAD = 50;
 
 /** The node id of the dock button a preview of app `key` (or of its window `only`) belongs to. */
-const anchorOf = (key: string, only: number) => (only ? "win:" + only : "app:" + key);
+const anchorOf = (key: string, only: number, instanceId?: string) =>
+  only ? (instanceId ? `win:${instanceId}:${only}` : "win:" + only) : instanceId ? `app:${instanceId}:${key}` : "app:" + key;
+const previewScope = (): BarScope => ({ role: preview.role, monitorKey: preview.monitorKey, barId: preview.barId, instanceId: preview.instanceId || undefined });
+const hoverToken = (key: string, only: number, scope?: BarScope) =>
+  `${scope?.barId ?? "primary"}:${scope?.role ?? "main"}:${scope?.monitorKey ?? ""}:${anchorOf(key, only, scope?.instanceId)}`;
 
 /** Stays visible while a window is peeked from the preview (DWMWA_EXCLUDED_FROM_PEEK). */
 function excludeFromPeek(window: HWND) {
@@ -212,11 +223,11 @@ function stopPeek() {
 }
 
 /**
- * The windows a preview of app `key` shows: all of them, or window `only` (an uncombined button's).
+ * The windows a preview of app `key` shows: all of them (scoped to `scope`), or window `only` (an uncombined button's).
  * Not one already gone that the window scan still lists: DWM has no thumbnail of it.
  */
-function windowsOf(key: string, only: number) {
-  const all = desktop.apps.find((a) => a.key === key)?.windows ?? [];
+function windowsOf(key: string, only: number, scope?: BarScope) {
+  const all = appForBar(key, scope)?.windows ?? [];
   const windows = only ? all.filter((w) => Number(w.hwnd) === only) : all;
   return windows.filter((w) => !preview.closed.includes(Number(w.hwnd)) && windowAlive(Number(w.hwnd)));
 }
@@ -304,14 +315,15 @@ let dragCardTimer: ReturnType<typeof setTimeout> | undefined;
  * hover time: its thumbnails open without taking the foreground, as on the taskbar, so the files
  * can go on to one of its windows. They close a moment after the files leave the icon and cards.
  */
-export function dragOverApp(key: string, hovered: boolean) {
+export function dragOverApp(key: string, hovered: boolean, scope?: BarScope) {
+  const token = hoverToken(key, 0, scope);
   if (hovered) {
     clearTimeout(leaveTimer);
-    dragKey = key;
-    void showFor(key, 0, () => dragKey === key || dragCard !== null);
+    dragKey = token;
+    void showFor(key, 0, () => dragKey === token || dragCard !== null, scope);
     return;
   }
-  if (dragKey === key) dragKey = "";
+  if (dragKey === token) dragKey = "";
   dragLeft();
 }
 
@@ -410,8 +422,11 @@ function ListRow(props: { hwnd: HWND; title: string; exe: string }) {
 }
 
 function PreviewView() {
-  const app = desktop.apps.find((a) => a.key === preview.key);
-  const windows = windowsOf(preview.key, preview.only);
+  setRenderScale(0);
+  resetCurrentBar();
+  const scope = previewScope();
+  const app = appForBar(preview.key, scope);
+  const windows = windowsOf(preview.key, preview.only, scope);
   return (
     <Window
       title={TITLE}
@@ -475,10 +490,10 @@ function clearRetired() {
  * Registers, hidden, the live thumbnails of the windows a preview of `key` (or of its window
  * `only`) shows, while another app's preview is up: taking over from it then registers nothing.
  */
-function stage(key: string, only: number) {
+function stage(key: string, only: number, scope?: BarScope) {
   const dest = hwnd;
   if (!dest) return;
-  const sources = windowsOf(key, only).map((w) => w.hwnd);
+  const sources = windowsOf(key, only, scope).map((w) => w.hwnd);
   for (const t of staged) if (!sources.includes(t.source)) t.thumb.dispose();
   staged = staged.filter((t) => sources.includes(t.source));
   for (const source of sources) {
@@ -501,7 +516,7 @@ function sourceOf(source: HWND, thumb: WindowThumbnail) {
 function layout() {
   const dest = hwnd;
   if (!dest || !preview.key) return;
-  const windows = windowsOf(preview.key, preview.only);
+  const windows = windowsOf(preview.key, preview.only, previewScope());
   if (!windows.length) return hidePreview(true);
   const { scale } = preview;
   const gap = Math.round(8 * scale);
@@ -615,13 +630,14 @@ function checkPointer() {
  * arrives, so the answer is usually in by the time the preview opens. A slow answer does not hold
  * the preview: it opens at the pointer and moves over the icon when the answer comes.
  */
-function centerOf(anchor: string, fresh = false): Promise<number | null> {
-  if (fresh || center?.key !== anchor) center = { key: anchor, at: DockWindow.nodeCenterAsync(anchor).catch(() => null) };
+function centerOf(anchor: string, fresh = false, barId?: string): Promise<number | null> {
+  const cacheKey = `${barId ?? ""}:${anchor}`;
+  if (fresh || center?.key !== cacheKey) center = { key: cacheKey, at: DockWindow.nodeCenterAsync(anchor, barId).catch(() => null) };
   const at = center.at;
   return Promise.race([at, new Promise<null>((resolve) => setTimeout(() => resolve(null), 80))]).then((x) => {
     if (x === null)
       void at.then((late) => {
-        if (late === null || !preview.key || anchorOf(preview.key, preview.only) !== anchor) return;
+        if (late === null || !preview.key || anchorOf(preview.key, preview.only, preview.instanceId) !== anchor || (barId && preview.barId !== barId)) return;
         anchorX = late;
         layout();
       });
@@ -657,8 +673,8 @@ export async function initWindowPreview(app: AppHandle) {
     // A list opened by a click closes when something else is clicked (it lost focus). A press on
     // its own icon leaves it to clickApp, which closes it when that click arrives.
     if (focused || !pinned || (peeking && pointerInsidePreview())) return;
-    const anchor = anchorOf(preview.key, preview.only);
-    if (change.to === "main" && DockWindow.pressedOn(anchor, change.pointerTarget)) return;
+    const anchor = anchorOf(preview.key, preview.only, preview.instanceId);
+    if (DockWindow.isDockWindowId(change.to) && DockWindow.pressedOn(anchor, change.pointerTarget, change.to)) return;
     hidePreview(true);
   });
 }
@@ -668,10 +684,14 @@ export async function initWindowPreview(app: AppHandle) {
  * bounds and live thumbnails, in the window as it is (hidden, or showing another app's). False
  * when `still()` turned false meanwhile.
  */
-async function prepare(key: string, only: number, still: () => boolean): Promise<boolean> {
+async function prepare(key: string, only: number, still: () => boolean, scope?: BarScope): Promise<boolean> {
   if (!handle) return false;
+  const nextRole: BarRole = scope?.role ?? "main";
+  const nextMonitorKey = scope?.monitorKey ?? null;
+  const nextBarId = scope?.barId ?? "primary";
+  const nextInstanceId = scope?.instanceId ?? "";
   const cursor = cursorPos();
-  const iconX = await centerOf(anchorOf(key, only));
+  const iconX = await centerOf(anchorOf(key, only, nextInstanceId), false, nextBarId);
   if (!still() || !handle) return false;
   const screen = screenAt(screens, cursor);
   if (screen) {
@@ -679,9 +699,21 @@ async function prepare(key: string, only: number, still: () => boolean): Promise
     area = { x: screen.x, y: screen.y, width: screen.width, height: screen.height };
   }
   anchorX = iconX ?? DockWindow.along(cursor, area);
-  if (preview.key !== key || preview.only !== only) clearThumbs();
+  if (
+    preview.key !== key ||
+    preview.only !== only ||
+    preview.role !== nextRole ||
+    preview.monitorKey !== nextMonitorKey ||
+    preview.barId !== nextBarId ||
+    preview.instanceId !== nextInstanceId
+  )
+    clearThumbs();
   preview.key = key;
   preview.only = only;
+  preview.role = nextRole;
+  preview.monitorKey = nextMonitorKey;
+  preview.barId = nextBarId;
+  preview.instanceId = nextInstanceId;
   layout();
   return true;
 }
@@ -697,8 +729,8 @@ function reveal() {
 }
 
 /** Places the preview for `key` (its window `only`, or all of them) and shows it, unless `still()` turned false meanwhile. */
-async function showFor(key: string, only: number, still: () => boolean) {
-  if (await prepare(key, only, still)) reveal();
+async function showFor(key: string, only: number, still: () => boolean, scope?: BarScope) {
+  if (await prepare(key, only, still, scope)) reveal();
 }
 
 /**
@@ -706,21 +738,32 @@ async function showFor(key: string, only: number, still: () => boolean) {
  * windows opens and stays (whatever the hover setting) until a window is picked, the icon is
  * clicked again, Esc, or a click elsewhere. Returns false when the click should go on as usual.
  */
-export function clickApp(key: string): boolean {
+export function clickApp(key: string, scope?: BarScope): boolean {
   clearTimeout(showTimer);
-  if (windowsOf(key, 0).length < 2 || config.multiWindowClick === "recent") {
+  const nextRole: BarRole = scope?.role ?? "main";
+  const nextMonitorKey = scope?.monitorKey ?? null;
+  const nextBarId = scope?.barId ?? "primary";
+  const nextInstanceId = scope?.instanceId ?? "";
+  if (windowsOf(key, 0, scope).length < 2 || config.multiWindowClick === "recent") {
     hidePreview(true);
     return false;
   }
-  if (pinned && preview.key === key) {
+  if (
+    pinned &&
+    preview.key === key &&
+    preview.role === nextRole &&
+    preview.monitorKey === nextMonitorKey &&
+    preview.barId === nextBarId &&
+    preview.instanceId === nextInstanceId
+  ) {
     hidePreview(true);
     return true;
   }
   pinned = true;
-  void showFor(key, 0, () => pinned).then(() => {
+  void showFor(key, 0, () => pinned, scope).then(() => {
     // Focus lets a click elsewhere (focus loss) or Esc close it, like the taskbar's list. The dock
     // never takes the foreground, so this does not take the pointer's hover from it.
-    if (!pinned || preview.key !== key) return;
+    if (!pinned || preview.key !== key || preview.barId !== nextBarId || preview.instanceId !== nextInstanceId) return;
     beforeList = foregroundWindow();
     handle?.activate();
   });
@@ -731,30 +774,34 @@ export function clickApp(key: string): boolean {
  * The pointer entered (or left) the button of app `key`, or the uncombined button of its window
  * `only`, which previews that window alone, as on the taskbar.
  */
-export function hoverApp(key: string, hovered: boolean, only = 0) {
-  clearTimeout(showTimer);
-  const anchor = anchorOf(key, only);
+export function hoverApp(key: string, hovered: boolean, only = 0, scope?: BarScope) {
+  const anchor = anchorOf(key, only, scope?.instanceId);
+  const token = hoverToken(key, only, scope);
   if (!hovered) {
-    if (hoveredKey === anchor) hoveredKey = "";
+    if (hoveredKey === token) {
+      clearTimeout(showTimer);
+      hoveredKey = "";
+    }
     checkPointer();
     return;
   }
-  hoveredKey = anchor;
+  clearTimeout(showTimer);
+  hoveredKey = token;
   checkPointer();
-  if (shown && anchor === anchorOf(preview.key, preview.only)) return;
-  if (config.hoverPreview) void centerOf(anchor, true);
+  if (shown && token === hoverToken(preview.key, preview.only, previewScope())) return;
+  if (config.hoverPreview) void centerOf(anchor, true, scope?.barId);
   // With a preview up, another icon takes over only if the pointer rests on it a moment, so
   // reaching for the first or last window across neighbouring icons keeps the preview.
   // The user's delay caps the switch too, so a short delay is short everywhere.
   const delay = Math.max(0, Number(config.previewDelay ?? 400));
   const wait = shown ? Math.min(220, delay) : delay;
   const due = performance.now() + wait;
-  const still = () => hoveredKey === anchor && !pinned;
+  const still = () => hoveredKey === token && !pinned;
   const open = async () => {
     // The pointer may have only crossed this icon on its way up to the open preview.
     if (!still() || !handle) return;
-    if (!config.hoverPreview || !windowsOf(key, only).length) return hidePreview(true);
-    if (!(await prepare(key, only, still))) return;
+    if (!config.hoverPreview || !windowsOf(key, only, scope).length) return hidePreview(true);
+    if (!(await prepare(key, only, still, scope))) return;
     const left = due - performance.now();
     if (left <= 0) return reveal();
     showTimer = setTimeout(() => still() && reveal(), left);
@@ -763,7 +810,7 @@ export function hoverApp(key: string, hovered: boolean, only = 0) {
   // one changes on screen as it is laid out, so that waits for the delay; its thumbnails register ahead.
   showTimer = setTimeout(() => {
     if (!shown) return void open();
-    if (still()) stage(key, only);
+    if (still()) stage(key, only, scope);
     showTimer = setTimeout(() => void open(), Math.max(0, due - performance.now()));
   }, Math.max(0, wait - PREPARE_AHEAD));
 }
@@ -776,6 +823,9 @@ export function hidePreview(now = false) {
   clearTimeout(showTimer);
   if (!now) return;
   stopPeek();
+  clearTimeout(dragCardTimer);
+  dragKey = "";
+  dragCard = null;
   // Closed with Esc or a second click on the icon, the list still has the keyboard: give it back.
   if (pinned && hwnd && beforeList && beforeList !== hwnd && foregroundWindow() === hwnd) activateWindow(beforeList);
   beforeList = null;
@@ -784,6 +834,10 @@ export function hidePreview(now = false) {
   shown = false;
   preview.key = "";
   preview.only = 0;
+  preview.role = "main";
+  preview.monitorKey = null;
+  preview.barId = "primary";
+  preview.instanceId = "";
   clearTimeout(leaveTimer);
   landing++;
   clearThumbs();
@@ -803,10 +857,10 @@ onShellEvent((event) => {
   // The icon may have moved too (the dock re-centres when an app opens or closes).
   relayout = setTimeout(() => {
     if (!preview.key) return;
-    const anchor = anchorOf(preview.key, preview.only);
+    const anchor = anchorOf(preview.key, preview.only, preview.instanceId);
     layout();
-    void centerOf(anchor, true).then((x) => {
-      if (x === null || !preview.key || anchorOf(preview.key, preview.only) !== anchor || x === anchorX) return;
+    void centerOf(anchor, true, preview.barId).then((x) => {
+      if (x === null || !preview.key || anchorOf(preview.key, preview.only, preview.instanceId) !== anchor || x === anchorX) return;
       anchorX = x;
       layout();
     });

@@ -8,6 +8,12 @@ const user32 = dlopen("user32.dll", {
 });
 
 const display = store({ scale: 0 });
+let renderScale = 0;
+
+/** Overrides scale synchronously while rendering a secondary bar on a monitor with its own DPI. */
+export function setRenderScale(scale: number) {
+  renderScale = scale > 0 ? scale : 0;
+}
 
 /**
  * Physical pixels per logical pixel in the dock's window (setDockScale); a render that reads it
@@ -15,6 +21,7 @@ const display = store({ scale: 0 });
  * sign-in, which a later scale change leaves behind.
  */
 export function systemScale() {
+  if (renderScale) return renderScale;
   if (display.scale) return display.scale;
   try {
     return (user32.symbols.GetDpiForSystem() || 96) / 96;

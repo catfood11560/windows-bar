@@ -15,7 +15,9 @@
     "search": "Buscar widgets",
     "nothingFound": "Nenhum widget encontrado. Tente outro nome ou categoria.",
     "onTheBarCount": "{{placed}} na barra",
-    "barIsEmpty": "Sua barra está sem widgets. Escolha alguns em Adicionar."
+    "barIsEmpty": "Sua barra está sem widgets. Escolha alguns em Adicionar.",
+    "mainMonitor": "Monitor principal",
+    "secondaryMonitors": "Monitores secundários"
   },
   "settings": {
     "automaticUpdatesWorkIn": "Atualizações automáticas funcionam na versão instalada pelo instalador.",
@@ -77,6 +79,10 @@
     "showDesktopInBar": "Mostrar área de trabalho no canto",
     "hideWindowsTaskbar": "Esconder a barra do Windows",
     "fullBarAlwaysHides": "A barra inteira sempre esconde a do Windows.",
+    "multiMonitor": "Vários monitores",
+    "multiMonitorDescription": "Exibe barras nos monitores secundários com disposição própria e conteúdo compartilhado.",
+    "multiMonitorAll": "Todos os monitores",
+    "multiMonitorPrimary": "Só o principal",
     "fadePopups": "Surgir suavemente",
     "hoverEffect": "Ao passar o mouse",
     "effect": "Efeito",
@@ -468,6 +474,7 @@
       "pinToDock": "Fixar no dock",
       "openFileLocation": "Abrir local do arquivo",
       "endTask": "Encerrar tarefa",
+      "endTaskAllMonitors": "Encerrar tarefa (todos os monitores)",
       "notOpen": "Não está aberto",
       "closeWindows_one": "Fechar janela",
       "closeWindows_other": "Fechar {{count}} janelas",

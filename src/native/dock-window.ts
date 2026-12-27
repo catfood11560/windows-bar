@@ -6,7 +6,11 @@ import {
   ABS_AUTOHIDE,
   cursorPos,
   explorerTray,
-  fullscreenAppActive,
+  explorerSecondaryTrays,
+  fullscreenWindowOnMonitor,
+  hasNormalWindowAboveOnMonitor,
+  isOwnTaskbarWindow,
+  isWindowStillFullscreen,
   isWindowVisible,
   setTaskbarState,
   showWindow,
@@ -22,13 +26,13 @@ import {
   type HWND,
 } from "./win32";
 import { join } from "node:path";
-import { existsSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { configDir } from "../config";
 import restoreScript from "../../scripts/restore-taskbar.ps1" with { type: "text" };
 import { output } from "../runtime/proc";
 import { exitApp, onExit } from "../services/exit";
 import { onShellEvent, type ShellEvent } from "./shell-events";
-import { setDockCovered } from "../services/poller";
+import { setDockCovered, setPrimaryDockCovered } from "../services/poller";
 import type { TaskbarEdge } from "../services/taskbar-prefs";
 import { setWindowPeek } from "@tarve/core";
 
@@ -54,9 +58,14 @@ const EXPLORER_SWITCHER = new Set(["XamlExplorerHostIslandWindow", "Multitasking
 const shellHosts = new Map<number, boolean>();
 
 /** Whether the window in front is part of the shell (Start, Search, a flyout, the taskbar; Task View with `switcher`). */
-export function shellSurfaceInFront(switcher = true) {
+export function shellSurfaceInFront(switcher = true, dockHwnd?: HWND | null) {
   const fg = foregroundWindow();
   if (!fg) return false;
+  if (dockHwnd) {
+    const dm = monitorOf(dockHwnd).monitor;
+    const fm = monitorOf(fg).monitor;
+    if (dm.left !== fm.left || dm.top !== fm.top) return false;
+  }
   const cls = windowClass(fg);
   if (EXPLORER_TASKBAR.has(cls) || (switcher && EXPLORER_SWITCHER.has(cls))) return true;
   const pid = windowPid(fg);
@@ -81,6 +90,8 @@ export interface DockWindowOptions {
   /** Docks the window as an AppBar: it then spans the reserved strip and the view lays itself out in it. */
   reserveSpace: boolean;
   hideNativeTaskbar: boolean;
+  /** Hide Explorer's secondary taskbars (Shell_SecondaryTrayWnd) while the primary dock hides the taskbar. */
+  hideSecondaryTaskbars?: boolean;
   bottomMargin: number;
   /** Logical px the window reaches up over the app above the strip, hiding its bottom frame line. */
   stripOverlap: number;
@@ -88,18 +99,32 @@ export interface DockWindowOptions {
   barHeight: number;
   /** The screen edge Windows' taskbar is set to (Settings > Taskbar > Taskbar location). */
   edge: TaskbarEdge;
+  /** True for the primary display dock (default). */
+  isPrimary?: boolean;
+  /** Identifier for this bar ("primary" or "secondary:x,y"). */
+  barId?: string;
+  /** Tarve window id ("main" or "dock-secondary:x,y"). */
+  windowId?: string;
+  /** Physical origin of the target display for a secondary dock. */
+  targetScreen?: { x: number; y: number };
+  /** Called once a secondary dock completes its first placement on its target monitor. */
+  onPlaced?: () => void;
 }
 
 /** Explorer's taskbar while the dock hides it, and the state to give back (null until the snapshot is read). */
 interface HiddenTaskbar {
   hwnd: HWND;
   state: number | null;
+  /** True only after snapshot persistence and watchdog launch succeed. */
+  ready: boolean;
   /** Given back by #restoreTaskbarNow: the calls still queued for it do nothing. */
   restored: boolean;
 }
 
 /** The taskbar state before the dock first hid it, kept until it is given back (the watchdog reads it too). */
 const SNAPSHOT = join(configDir, "taskbar-state.json");
+/** PID-scoped live dock handles + secondary-restore flag, updated atomically for the watchdog. */
+const HWNDS_FILE = join(configDir, `dock-hwnds-${process.pid}.txt`);
 
 function readSnapshot(): number {
   const state = Number(readFileSync(SNAPSHOT, "utf8"));
@@ -127,6 +152,9 @@ export class DockWindow {
   #app: AppHandle;
   #hwnd: HWND;
   #options: DockWindowOptions;
+  #isPrimary: boolean;
+  #barId: string;
+  #windowId: string;
   #size = { width: 0, height: 0 };
   /** Logical thickness of the current AppBar, or -1 while not docked. */
   #reserved = -1;
@@ -149,10 +177,20 @@ export class DockWindow {
   #queued = 0;
   #rehideQueued: { taskbar: HiddenTaskbar; force: boolean } | null = null;
   #hiddenForFullscreen = false;
+  #fullscreenHwnd: HWND | null = null;
+  #placed: boolean;
+  #onPlaced?: () => void;
+  #hiddenSecondaries = new Set<string>();
+  #restoredSecondaries = new Set<string>();
   #offShell: () => void;
   #offScreens: () => void;
   #offAppBar: () => void;
+  #offExit: () => void;
   #lostChecks = 0;
+  #verifyTimer: ReturnType<typeof setTimeout> | undefined;
+  #verifyGen = 0;
+  #placeVerifyTimer: ReturnType<typeof setTimeout> | undefined;
+  #placeAttempts = 0;
   #redock: ReturnType<typeof setTimeout> | undefined;
   #watchdog = false;
   #disposed = false;
@@ -161,6 +199,11 @@ export class DockWindow {
     this.#app = app;
     this.#hwnd = hwnd;
     this.#options = options;
+    this.#isPrimary = options.isPrimary !== false;
+    this.#placed = this.#isPrimary;
+    this.#onPlaced = options.onPlaced;
+    this.#barId = options.barId ?? (this.#isPrimary ? "primary" : "secondary");
+    this.#windowId = options.windowId ?? (this.#isPrimary ? "main" : `dock-${this.#barId}`);
     excludeFromPeek(hwnd);
     this.#offShell = onShellEvent((event) => this.#onShellEvent(event));
     // Monitors added or removed, resolution, scale or work area changed: lay out again and check
@@ -168,35 +211,169 @@ export class DockWindow {
     this.#offScreens = app.onScreensChange(() => {
       // Auto-hide turned off outside the dock (Windows' settings, another program) gives the hidden
       // taskbar its strip back, below the dock's: only the work area tells, the taskbar stays hidden.
-      this.#rehideTaskbar(true);
+      if (this.#isPrimary) this.#rehideTaskbar(true);
       void this.layout();
-      void this.#verifyReservation();
+      this.#scheduleVerifyReservation();
     });
     // Explorer tells every AppBar when a full-screen app opens or closes (ABN_FULLSCREENAPP).
     this.#offAppBar = app.onAppBarChange(({ change }) => {
       if (change === "fullscreenOpen" || change === "fullscreenClose") this.checkFullscreen();
     });
-    if (DockWindow.#hidesTaskbar(options)) this.#hideTaskbar();
+    if (this.#isPrimary && DockWindow.#hidesTaskbar(options)) this.#hideTaskbar();
     // Exiting without dispose() and settleTaskbar() first leaves no time for the queued calls.
-    onExit(() => {
+    this.#offExit = onExit(() => {
       this.dispose();
-      this.#restoreTaskbarNow();
+      if (this.#isPrimary) this.#restoreTaskbarNow();
     });
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-      process.once(signal, () => {
-        this.dispose();
-        // Explorer hides its taskbar again a moment after the restore (see settleTaskbar).
-        void this.settleTaskbar().finally(() => exitApp(0));
-      });
+    if (this.#isPrimary) {
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+        process.once(signal, () => {
+          for (const dock of [...DockWindow.#all]) dock.dispose();
+          // Explorer hides its taskbar again a moment after the restore (see settleTaskbar).
+          void this.settleTaskbar().finally(() => exitApp(0));
+        });
+      }
     }
     this.layout();
   }
 
-  static #current: DockWindow | null = null;
-  /** The dock's window; null once disposed (the dock is quitting). */
+  static #primary: DockWindow | null = null;
+  static #all = new Set<DockWindow>();
+  static #windowIds = new Set<string>(["main"]);
+  static #fullscreenListeners = new Set<() => void>();
+
+  static #hiddenSecondaryOrigins(): string[] {
+    const primary = DockWindow.#primary;
+    return primary ? [...primary.#hiddenSecondaries] : [];
+  }
+
+  static #writeHwndsFile(force = false): boolean {
+    const primary = DockWindow.#primary;
+    if (!force && (!primary || (!primary.#taskbar && !primary.#watchdog))) return true;
+    try {
+      const tmp = `${HWNDS_FILE}.tmp`;
+      const payload = JSON.stringify({
+        hwnds: DockWindow.handles().map((h) => Number(h)),
+        secondaryMonitors: DockWindow.#hiddenSecondaryOrigins(),
+      });
+      writeFileSync(tmp, payload);
+      renameSync(tmp, HWNDS_FILE);
+      return true;
+    } catch (error) {
+      console.error("[dock] hwnd list", error);
+      return false;
+    }
+  }
+
+  static #syncDockCovered() {
+    const live = DockWindow.all();
+    setDockCovered(live.length > 0 && live.every((d) => d.#hiddenForFullscreen));
+    const primary = DockWindow.#primary;
+    setPrimaryDockCovered(!primary || primary.#hiddenForFullscreen);
+    for (const fn of DockWindow.#fullscreenListeners) fn();
+  }
+
+  /** Subscribes to per-dock fullscreen state changes (used by auto-hide edge sensors). */
+  static onFullscreenChange(fn: () => void): () => void {
+    DockWindow.#fullscreenListeners.add(fn);
+    return () => DockWindow.#fullscreenListeners.delete(fn);
+  }
+
+  /** Live dock matching `barId`, or null when not present. */
+  static byBarId(barId: string): DockWindow | null {
+    for (const dock of DockWindow.#all) {
+      if (!dock.#disposed && dock.#barId === barId) return dock;
+    }
+    return null;
+  }
+
+  /** Monitor origin keys ("x,y") of secondary docks that have completed placement on their target screen. */
+  static activeSecondaryMonitors(): Set<string> {
+    const origins = new Set<string>();
+    for (const dock of DockWindow.#all) {
+      if (dock.#disposed || dock.#isPrimary || !dock.#placed) continue;
+      const t = dock.#options.targetScreen;
+      if (t) origins.add(`${t.x},${t.y}`);
+      else {
+        const m = monitorOf(dock.#hwnd).monitor;
+        origins.add(`${m.left},${m.top}`);
+      }
+    }
+    return origins;
+  }
+
+  /** True when at least one placed secondary dock window is live. */
+  static hasLiveSecondary(): boolean {
+    for (const dock of DockWindow.#all) {
+      if (!dock.#disposed && !dock.#isPrimary && dock.#placed) return true;
+    }
+    return false;
+  }
+
+  static #searchFor(barId?: string): DockWindow[] {
+    if (!barId) return DockWindow.#searchOrder();
+    const matched = DockWindow.byBarId(barId);
+    return matched ? [matched] : [];
+  }
+
+  /** All live (non-disposed) dock windows. */
+  static all(): DockWindow[] {
+    return [...DockWindow.#all].filter((d) => !d.#disposed);
+  }
+
+  /** All live dock window handles. */
+  static handles(): HWND[] {
+    return DockWindow.all().map((d) => d.#hwnd);
+  }
+
+  /** Whether a Tarve focus-change window id belongs to one of the dock bars. */
+  static isDockWindowId(id: string | undefined): boolean {
+    return !!id && DockWindow.#windowIds.has(id);
+  }
+
+  /** The primary dock's window; null once disposed (the dock is quitting). */
   static handle(): HWND | null {
-    const dock = DockWindow.#current;
+    const dock = DockWindow.#primary;
     return dock && !dock.#disposed ? dock.#hwnd : null;
+  }
+
+  /** The dock whose monitor (or window) contains `p`, falling back to primary. */
+  static forPoint(p: { x: number; y: number } = cursorPos()): DockWindow | null {
+    const live = DockWindow.all();
+    for (const dock of live) {
+      const r = windowRect(dock.#hwnd);
+      if (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) return dock;
+    }
+    for (const dock of live) {
+      const m = monitorOf(dock.#hwnd).monitor;
+      if (p.x >= m.left && p.x < m.right && p.y >= m.top && p.y < m.bottom) return dock;
+    }
+    return DockWindow.#primary ?? live[0] ?? null;
+  }
+
+  /** The dock whose monitor overlaps `area` (centred), falling back to cursor/primary. */
+  static forArea(area: Area): DockWindow | null {
+    const cx = area.x + area.width / 2;
+    const cy = area.y + area.height / 2;
+    const live = DockWindow.all();
+    for (const dock of live) {
+      const m = monitorOf(dock.#hwnd).monitor;
+      if (cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom) return dock;
+    }
+    return DockWindow.forPoint() ?? DockWindow.#primary ?? live[0] ?? null;
+  }
+
+  /** Live docks ordered with the one under the pointer (or `preferred`) first. */
+  static #searchOrder(preferred?: DockWindow | null): DockWindow[] {
+    const ordered: DockWindow[] = [];
+    const add = (d: DockWindow | null | undefined) => {
+      if (d && !d.#disposed && !ordered.includes(d)) ordered.push(d);
+    };
+    add(preferred);
+    add(DockWindow.forPoint());
+    add(DockWindow.#primary);
+    for (const d of DockWindow.#all) add(d);
+    return ordered;
   }
 
   static #vertical(dock: DockWindow) {
@@ -205,7 +382,7 @@ export class DockWindow {
 
   /** A point's coordinate along the dock: x on a horizontal dock, y on a vertical one (physical px). */
   static along(p: { x: number; y: number } | null | undefined, area: Area): number {
-    const dock = DockWindow.#current;
+    const dock = DockWindow.forArea(area);
     const vertical = !!dock && DockWindow.#vertical(dock);
     if (!p) return vertical ? area.y + area.height / 2 : area.x + area.width / 2;
     return vertical ? p.y : p.x;
@@ -218,31 +395,33 @@ export class DockWindow {
   }
 
   /** Centre of a dock node (by id) along the dock, in physical screen px; null if it is not laid out. */
-  static nodeCenter(id: string): number | null {
-    const dock = DockWindow.#current;
-    if (!dock) return null;
-    const box = dock.#app.layout([id])?.[id];
-    return box ? DockWindow.#center(dock, box) : null;
+  static nodeCenter(id: string, barId?: string): number | null {
+    for (const dock of DockWindow.#searchFor(barId)) {
+      const box = dock.#app.layout([id])?.[id];
+      if (box) return DockWindow.#center(dock, box);
+    }
+    return null;
   }
 
   /** A dock node's border box on screen (physical px); null if it is not laid out. */
-  static nodeScreenRect(id: string): { x: number; y: number; width: number; height: number } | null {
-    const dock = DockWindow.#current;
-    if (!dock) return null;
-    const box = dock.#app.layout([id])?.[id];
-    if (!box) return null;
-    const r = windowRect(dock.#hwnd);
-    const s = dock.#scale;
-    return { x: Math.round(r.left + box.x * s), y: Math.round(r.top + box.y * s), width: Math.round(box.borderWidth * s), height: Math.round(box.borderHeight * s) };
+  static nodeScreenRect(id: string, barId?: string): { x: number; y: number; width: number; height: number } | null {
+    for (const dock of DockWindow.#searchFor(barId)) {
+      const box = dock.#app.layout([id])?.[id];
+      if (!box) continue;
+      const r = windowRect(dock.#hwnd);
+      const s = dock.#scale;
+      return { x: Math.round(r.left + box.x * s), y: Math.round(r.top + box.y * s), width: Math.round(box.borderWidth * s), height: Math.round(box.borderHeight * s) };
+    }
+    return null;
   }
 
   /** nodeCenter without blocking the JS thread: resolves once the renderer answers. */
-  static async nodeCenterAsync(id: string): Promise<number | null> {
-    const dock = DockWindow.#current;
-    if (!dock) return null;
-    const box = (await dock.#app.layoutAsync([id]).catch(() => undefined))?.[id];
-    if (!box || dock.#disposed) return null;
-    return DockWindow.#center(dock, box);
+  static async nodeCenterAsync(id: string, barId?: string): Promise<number | null> {
+    for (const dock of DockWindow.#searchFor(barId)) {
+      const box = (await dock.#app.layoutAsync([id]).catch(() => undefined))?.[id];
+      if (box && !dock.#disposed) return DockWindow.#center(dock, box);
+    }
+    return null;
   }
 
   /**
@@ -252,7 +431,7 @@ export class DockWindow {
    * or the pointer, and kept inside `area`. The taskbar opens its flyouts the same way.
    */
   static placePopup(width: number, height: number, gap: number, area: Area, center: number | null, fallback = 56): { x: number; y: number } {
-    const dock = DockWindow.#current;
+    const dock = DockWindow.forArea(area);
     const edge = dock ? dock.#options.edge : "bottom";
     const scale = dock ? dock.#scale : 1;
     const vertical = edge === "left" || edge === "right";
@@ -277,20 +456,22 @@ export class DockWindow {
    * Whether the pointer is on dock node `id` now (physical screen px), across the whole bar where
    * its HitReach reaches.
    */
-  static pointerOn(id: string): boolean {
-    const dock = DockWindow.#current;
-    if (!dock) return false;
-    const box = dock.#app.layout([id])?.[id];
-    if (!box) return false;
-    const r = windowRect(dock.#hwnd);
+  static pointerOn(id: string, barId?: string): boolean {
     const p = cursorPos();
-    const s = dock.#scale;
-    const x0 = r.left + box.x * s;
-    const y0 = r.top + box.y * s;
-    const inX = p.x >= x0 && p.x <= x0 + box.borderWidth * s;
-    const inY = p.y >= y0 && p.y <= y0 + box.borderHeight * s;
-    const inBar = p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
-    return inBar && (DockWindow.#vertical(dock) ? inY : inX);
+    for (const dock of DockWindow.#searchFor(barId)) {
+      const r = windowRect(dock.#hwnd);
+      const inBar = p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom;
+      if (!inBar) continue;
+      const box = dock.#app.layout([id])?.[id];
+      if (!box) continue;
+      const s = dock.#scale;
+      const x0 = r.left + box.x * s;
+      const y0 = r.top + box.y * s;
+      const inX = p.x >= x0 && p.x <= x0 + box.borderWidth * s;
+      const inY = p.y >= y0 && p.y <= y0 + box.borderHeight * s;
+      if (DockWindow.#vertical(dock) ? inY : inX) return true;
+    }
+    return false;
   }
 
   /** The window spans a whole strip (its own AppBar, or the hidden taskbar's) rather than hugging the dock. */
@@ -302,17 +483,26 @@ export class DockWindow {
    * Whether the press a blur's `pointerTarget` names landed on dock node `anchor`: the node itself
    * or one inside its span along the dock (a button's HitReach reaches across the bar, not along it).
    */
-  static pressedOn(anchor: string, target: string | undefined): boolean {
-    const dock = DockWindow.#current;
-    if (!dock || !target) return false;
-    if (target === anchor) return true;
-    const boxes = dock.#app.layout([anchor, target]);
-    const a = boxes?.[anchor];
-    const t = boxes?.[target];
-    if (!a || !t) return false;
-    return DockWindow.#vertical(dock)
-      ? t.y >= a.y - 0.5 && t.y + t.borderHeight <= a.y + a.borderHeight + 0.5
-      : t.x >= a.x - 0.5 && t.x + t.borderWidth <= a.x + a.borderWidth + 0.5;
+  static pressedOn(anchor: string, target: string | undefined, windowId?: string): boolean {
+    if (!target) return false;
+    const matched = windowId ? DockWindow.all().find((d) => d.#windowId === windowId) : undefined;
+    if (matched && target === anchor) return true;
+    const candidates = matched ? [matched] : DockWindow.#searchOrder();
+    for (const dock of candidates) {
+      if (target === anchor) {
+        if (dock.#app.layout([anchor])?.[anchor]) return true;
+        continue;
+      }
+      const boxes = dock.#app.layout([anchor, target]);
+      const a = boxes?.[anchor];
+      const t = boxes?.[target];
+      if (!a || !t) continue;
+      const inside = DockWindow.#vertical(dock)
+        ? t.y >= a.y - 0.5 && t.y + t.borderHeight <= a.y + a.borderHeight + 0.5
+        : t.x >= a.x - 0.5 && t.x + t.borderWidth <= a.x + a.borderWidth + 0.5;
+      if (inside) return true;
+    }
+    return false;
   }
 
   /** The full-width bar replaces the Windows taskbar, so it always hides it. */
@@ -320,29 +510,88 @@ export class DockWindow {
     return options.hideNativeTaskbar || options.mode === "full";
   }
 
-  /** Takes over the app's window; call after `app.ready`. */
+  /** Takes over the primary app window; call after `app.ready`. */
   static attach(app: AppHandle, options: DockWindowOptions): DockWindow {
     const handle = app.nativeHandle();
     if (!handle) throw new Error("dock window has no native handle");
-    return (DockWindow.#current = new DockWindow(app, Number(handle) as Pointer, options));
+    const dock = new DockWindow(app, Number(handle) as Pointer, { ...options, isPrimary: true, barId: options.barId ?? "primary", windowId: options.windowId ?? "main" });
+    DockWindow.#primary = dock;
+    DockWindow.#all.add(dock);
+    DockWindow.#windowIds.add(dock.#windowId);
+    DockWindow.#writeHwndsFile();
+    DockWindow.#syncDockCovered();
+    return dock;
+  }
+
+  /** Attaches a secondary monitor dock window; never touches the primary taskbar snapshot or watchdog. */
+  static attachSecondary(app: AppHandle, options: DockWindowOptions): DockWindow {
+    const handle = app.nativeHandle();
+    if (!handle) throw new Error("secondary dock window has no native handle");
+    const dock = new DockWindow(app, Number(handle) as Pointer, { ...options, isPrimary: false, hideNativeTaskbar: false, hideSecondaryTaskbars: false });
+    DockWindow.#all.add(dock);
+    DockWindow.#windowIds.add(dock.#windowId);
+    DockWindow.#writeHwndsFile();
+    DockWindow.#syncDockCovered();
+    return dock;
+  }
+
+  /** Checks fullscreen occlusion across all live dock windows. */
+  static checkAllFullscreen() {
+    for (const dock of DockWindow.all()) dock.checkFullscreen();
   }
 
   get hwnd() {
     return this.#hwnd;
   }
 
+  get isPrimary() {
+    return this.#isPrimary;
+  }
+
+  get barId() {
+    return this.#barId;
+  }
+
+  get windowId() {
+    return this.#windowId;
+  }
+
+  get hiddenForFullscreen() {
+    return this.#hiddenForFullscreen;
+  }
+
   update(options: Partial<DockWindowOptions>) {
     const before = this.#options;
-    // New settings may fix what made the reservation fail: allow re-registering again.
-    this.#lostChecks = 0;
-    this.#options = { ...before, ...options };
-    const hide = DockWindow.#hidesTaskbar(this.#options);
-    if (DockWindow.#hidesTaskbar(before) !== hide) {
-      if (hide) this.#hideTaskbar();
-      else this.#restoreTaskbar();
-    } else if (hide && before.edge !== this.#options.edge) {
-      // Moved to another edge: auto-hide at the bottom, the normal state elsewhere.
-      this.#rehideTaskbar(true);
+    const next = { ...before, ...options };
+    // New settings may fix what made the reservation fail; only reset retry count when reservation inputs change.
+    const reservationChanged =
+      before.mode !== next.mode ||
+      before.reserveSpace !== next.reserveSpace ||
+      before.edge !== next.edge ||
+      before.barHeight !== next.barHeight ||
+      before.bottomMargin !== next.bottomMargin ||
+      before.stripOverlap !== next.stripOverlap ||
+      before.hideNativeTaskbar !== next.hideNativeTaskbar ||
+      !!before.hideSecondaryTaskbars !== !!next.hideSecondaryTaskbars ||
+      before.targetScreen?.x !== next.targetScreen?.x ||
+      before.targetScreen?.y !== next.targetScreen?.y;
+    if (reservationChanged) this.#lostChecks = 0;
+    this.#options = next;
+    if (this.#isPrimary) {
+      const hide = DockWindow.#hidesTaskbar(this.#options);
+      const beforeHide = DockWindow.#hidesTaskbar(before);
+      if (beforeHide !== hide) {
+        if (hide) this.#hideTaskbar();
+        else this.#restoreTaskbar();
+      } else {
+        if (hide && before.edge !== this.#options.edge) {
+          // Moved to another edge: auto-hide at the bottom, the normal state elsewhere.
+          this.#rehideTaskbar(true);
+        }
+        if (hide && !!before.hideSecondaryTaskbars !== !!this.#options.hideSecondaryTaskbars) {
+          this.syncSecondaryTrays();
+        }
+      }
     }
     this.layout();
   }
@@ -352,7 +601,7 @@ export class DockWindow {
 
   /** Done once the window is as its settings make it: Explorer docks it a moment after it is asked to, and at most every 0.4 s (#dock). */
   static async placed() {
-    const dock = DockWindow.#current;
+    const dock = DockWindow.#primary;
     if (!dock) return;
     await dock.layout();
     const until = performance.now() + 1000;
@@ -371,26 +620,55 @@ export class DockWindow {
     this.layout();
   }
 
+  #targetScreenKey = "";
+
   async layout() {
     if (this.#disposed) return;
     const run = ++this.#layoutRun;
     const full = this.#options.mode === "full";
-    // The dock stands in for the main taskbar, which Explorer keeps on the primary display and moves
-    // to the display the user makes the main one.
-    const screen = (await this.#app.screens().catch(() => undefined))?.screens.find((s) => s.primary);
+    const screens = (await this.#app.screens().catch(() => undefined))?.screens ?? [];
+    const target = this.#options.targetScreen;
+    const screen = this.#isPrimary
+      ? screens.find((s) => s.primary)
+      : target
+        ? screens.find((s) => !s.primary && s.x === target.x && s.y === target.y)
+        : screens.find((s) => !s.primary);
     if (run !== this.#layoutRun || this.#disposed) return;
-    if (screen) this.#scale = screen.scale;
+    if (!screen && !this.#isPrimary) return;
+    if (screen) {
+      this.#scale = screen.scale;
+      const sk = `${screen.x},${screen.y}`;
+      if (sk !== this.#targetScreenKey) {
+        this.#targetScreenKey = sk;
+        this.#movedTo = "";
+        this.#placeAttempts = 0;
+      }
+    }
 
     const edge = this.#options.edge;
     // Off the bottom edge Windows does not auto-hide its taskbar: it stays in the normal state,
     // hidden, and keeps its strip reserved. The bar and the strip-spanning dock cover that strip.
-    if (edge !== "bottom" && this.#taskbar && (this.#options.reserveSpace || full)) {
+    const primary = DockWindow.#primary;
+    const primaryTaskbarReady = !!primary && !!primary.#taskbar?.ready;
+    const coverTray =
+      edge !== "bottom" && (this.#options.reserveSpace || full)
+        ? this.#isPrimary
+          ? this.#taskbar?.ready ? this.#taskbar.hwnd : null
+          : screen && primaryTaskbarReady && primary.#options.hideSecondaryTaskbars && primary.#hiddenSecondaries.has(`${screen.x},${screen.y}`)
+            ? (explorerSecondaryTrays().find((h) => {
+                const m = monitorOf(h).monitor;
+                return m.left === screen.x && m.top === screen.y;
+              }) ?? null)
+            : null
+        : null;
+    if (coverTray) {
       this.#unreserve();
       if (!this.#size.width) return;
-      const r = windowRect(this.#taskbar.hwnd);
+      const r = windowRect(coverTray);
       if (r.right - r.left <= 0 || r.bottom - r.top <= 0) return;
       this.#covering = true;
       this.#setBounds({ x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top, physical: true });
+      if (!this.#isPrimary && screen) void this.#confirmPlaced(screen, run);
       return;
     }
     this.#covering = false;
@@ -400,8 +678,16 @@ export class DockWindow {
       if (!this.#size.width) return;
       // The window spans the reserved strip and the view adds the margins.
       const thickness = this.#options.barHeight + (full ? 0 : this.#options.bottomMargin * 2);
-      if (screen) this.#moveToScreen(screen, edge);
+      if (screen) {
+        const moved = this.#moveToScreen(screen, edge);
+        // Wait for the window to land on its target monitor before registering/positioning its AppBar.
+        if (moved && !this.#isPrimary) {
+          await this.#app.layoutAsync([]).catch(() => undefined);
+          if (run !== this.#layoutRun || this.#disposed) return;
+        }
+      }
       this.#dock(edge, thickness, edge === "bottom" ? this.#options.stripOverlap : 0);
+      if (!this.#isPrimary && screen) void this.#confirmPlaced(screen, run);
       return;
     }
     this.#unreserve();
@@ -416,7 +702,9 @@ export class DockWindow {
     const height = full ? (vertical ? screen.height : thick) : Math.ceil(this.#size.height * scale);
     const margin = full ? 0 : Math.round(this.#options.bottomMargin * scale);
     // With the taskbar hidden the dock takes its place; otherwise it stays beside what it reserves.
-    const outer = this.#taskbar ? screen : screen.workArea;
+    const secondaryHidden =
+      !this.#isPrimary && primaryTaskbarReady && !!primary.#options.hideSecondaryTaskbars && primary.#hiddenSecondaries.has(`${screen.x},${screen.y}`);
+    const outer = (this.#isPrimary ? !!this.#taskbar?.ready : secondaryHidden) ? screen : screen.workArea;
     // Along the edge: centred, or at its start (left, or top on a side edge) like the taskbar's icons.
     const start = this.#options.align === "left";
     const x = vertical
@@ -426,6 +714,44 @@ export class DockWindow {
       ? full ? screen.y : start ? screen.y + margin : screen.y + Math.round((screen.height - height) / 2)
       : edge === "top" ? outer.y + margin : outer.y + outer.height - margin - height;
     this.#setBounds({ x, y, width, height, physical: true });
+    if (!this.#isPrimary && screen) void this.#confirmPlaced(screen, run);
+  }
+
+  async #confirmPlaced(screen: ScreenInfo, run: number) {
+    if (this.#isPrimary || this.#placed || this.#disposed || run !== this.#layoutRun) return;
+    clearTimeout(this.#placeVerifyTimer);
+    this.#placeVerifyTimer = undefined;
+    if (this.#placesQueued > 0) await this.#explorer;
+    let layoutOk = false;
+    try {
+      layoutOk = (await this.#app.layoutAsync([])) !== undefined;
+    } catch {
+      layoutOk = false;
+    }
+    if (this.#placed || this.#disposed || run !== this.#layoutRun) return;
+    const m = monitorOf(this.#hwnd).monitor;
+    const r = windowRect(this.#hwnd);
+    if (layoutOk && m.left === screen.x && m.top === screen.y && r.right > r.left && r.bottom > r.top) {
+      this.#placeAttempts = 0;
+      this.#markPlaced();
+      return;
+    }
+    if (this.#placeAttempts < 3) {
+      this.#placeAttempts++;
+      this.#placeVerifyTimer = setTimeout(() => {
+        this.#placeVerifyTimer = undefined;
+        void this.#confirmPlaced(screen, run);
+      }, 150);
+    }
+  }
+
+  #markPlaced() {
+    if (this.#isPrimary || this.#placed || this.#disposed) return;
+    this.#placed = true;
+    DockWindow.#syncDockCovered();
+    const primary = DockWindow.#primary;
+    primary?.syncSecondaryTrays();
+    this.#onPlaced?.();
   }
 
   /**
@@ -462,10 +788,14 @@ export class DockWindow {
    * off: every docking changes a work area, which runs layout() again (app.onScreensChange). The
    * primary display always starts at 0,0, so the display left behind tells the moves apart.
    */
-  #moveToScreen(screen: ScreenInfo, edge: TaskbarEdge) {
+  #moveToScreen(screen: ScreenInfo, edge: TaskbarEdge): boolean {
     const m = monitorOf(this.#hwnd).monitor;
+    if (m.left === screen.x && m.top === screen.y) {
+      this.#movedTo = "";
+      return false;
+    }
     const key = `${m.left},${m.top},${m.right},${m.bottom}`;
-    if ((m.left === screen.x && m.top === screen.y) || this.#movedTo === key) return;
+    if (this.#movedTo === key) return false;
     this.#movedTo = key;
     this.#unreserve();
     const r = windowRect(this.#hwnd);
@@ -478,6 +808,7 @@ export class DockWindow {
       height,
       physical: true,
     });
+    return true;
   }
 
   /** app.appBar and app.setBounds calls waiting in #explorer. */
@@ -538,29 +869,106 @@ export class DockWindow {
       });
   }
 
+  /** Serializes secondary taskbar hide/restore on the Explorer queue after the primary hide is ready. */
+  syncSecondaryTrays() {
+    if (!this.#isPrimary || this.#disposed || !this.#taskbar) return;
+    this.#enqueue(() => this.#applySecondaryTrays());
+  }
+
+  #applySecondaryTrays() {
+    if (!this.#isPrimary || this.#disposed || !this.#taskbar?.ready) return;
+    const active = this.#options.hideSecondaryTaskbars ? DockWindow.activeSecondaryMonitors() : null;
+    if (!active && !this.#hiddenSecondaries.size) return;
+    let changedOrigins = false;
+    for (const tray of explorerSecondaryTrays()) {
+      const m = monitorOf(tray).monitor;
+      const origin = `${m.left},${m.top}`;
+      if (active && active.has(origin)) {
+        const wasHidden = this.#hiddenSecondaries.has(origin);
+        this.#hiddenSecondaries.add(origin);
+        // Persist recovery metadata BEFORE hiding; revert & skip hiding if persistence fails.
+        if (!DockWindow.#writeHwndsFile()) {
+          if (!wasHidden) this.#hiddenSecondaries.delete(origin);
+          continue;
+        }
+        if (!wasHidden) changedOrigins = true;
+        showWindowAsync(tray, SW_HIDE);
+      } else if (this.#hiddenSecondaries.has(origin)) {
+        // Keep origin in recovery metadata until ShowWindowAsync actually succeeds.
+        if (!showWindowAsync(tray, SW_SHOWNA)) continue;
+        this.#hiddenSecondaries.delete(origin);
+        changedOrigins = true;
+        DockWindow.#writeHwndsFile();
+      }
+    }
+    if (changedOrigins) {
+      for (const d of DockWindow.all()) if (!d.#isPrimary) void d.layout();
+    }
+  }
+
   #hideTaskbar() {
-    if (this.#taskbar) return;
+    if (!this.#isPrimary || this.#taskbar) return;
     const tray = explorerTray();
     if (!tray) return;
     // Exclusive creation preserves the first clean snapshot across crashes/restarts: one already
     // there is the state to give back.
-    const taskbar: HiddenTaskbar = { hwnd: tray, state: existsSync(SNAPSHOT) ? readSnapshot() : null, restored: false };
+    let initialState: number | null = null;
+    if (existsSync(SNAPSHOT)) {
+      try {
+        initialState = readSnapshot();
+      } catch {
+        initialState = null;
+      }
+    }
+    const taskbar: HiddenTaskbar = { hwnd: tray, state: initialState, ready: false, restored: false };
     this.#taskbar = taskbar;
     this.#unrestored.add(taskbar);
     this.#enqueue(async () => {
-      const current = taskbar.state === null ? await this.#taskbarState() : null;
-      if (taskbar.restored) return;
+      let createdSnapshot = false;
+      const abortBeforeReady = () => {
+        if (createdSnapshot) rmSync(SNAPSHOT, { force: true });
+        if (!this.#watchdog) rmSync(HWNDS_FILE, { force: true });
+        taskbar.restored = true;
+        this.#unrestored.delete(taskbar);
+        if (this.#taskbar === taskbar) this.#taskbar = null;
+      };
       try {
-        // Written here also when it was read above: a restore queued before this hide removes it.
-        writeFileSync(SNAPSHOT, String(taskbar.state ?? current), { flag: "wx" });
+        const current = taskbar.state === null ? await this.#taskbarState() : null;
+        if (taskbar.restored || this.#taskbar !== taskbar) return abortBeforeReady();
+        try {
+          // Written here also when it was read above: a restore queued before this hide removes it.
+          writeFileSync(SNAPSHOT, String(taskbar.state ?? current), { flag: "wx" });
+          createdSnapshot = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        try {
+          taskbar.state = readSnapshot();
+        } catch {
+          const fallbackState = current ?? (await this.#taskbarState());
+          writeFileSync(SNAPSHOT, String(fallbackState));
+          taskbar.state = readSnapshot();
+        }
+        const ok = await this.#startWatchdog(taskbar.state);
+        if (!ok || taskbar.restored || this.#taskbar !== taskbar) return abortBeforeReady();
+        taskbar.ready = true;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        console.error("[dock] hide taskbar", error);
+        return abortBeforeReady();
       }
-      taskbar.state = readSnapshot();
-      this.#startWatchdog(taskbar.state);
-      if (!taskbar.restored) await this.#setTaskbarState(stateOf(this.#hiddenState(taskbar)));
-      // Async: a plain ShowWindow on Explorer's window waits for its busy thread (up to ~300 ms).
-      if (!taskbar.restored) showWindowAsync(taskbar.hwnd, SW_HIDE);
+      try {
+        await this.#setTaskbarState(stateOf(this.#hiddenState(taskbar)));
+        // Async: a plain ShowWindow on Explorer's window waits for its busy thread (up to ~300 ms).
+        if (!taskbar.restored && this.#taskbar === taskbar) {
+          showWindowAsync(taskbar.hwnd, SW_HIDE);
+          this.#applySecondaryTrays();
+          // Re-layout bars now that taskbar.ready is true (top/left/right non-reserved bars cover tray / use screen bounds).
+          for (const d of DockWindow.all()) void d.layout();
+        }
+      } catch (error) {
+        console.error("[dock] hide taskbar apply", error);
+        if (this.#taskbar === taskbar) this.#restoreTaskbar();
+      }
     });
   }
 
@@ -568,25 +976,30 @@ export class DockWindow {
    * A helper outside this process that brings the taskbar back when the dock dies, even when it
    * is killed or crashes. It is started through WMI so it is not part of this process's job.
    */
-  #startWatchdog(state: number) {
-      if (this.#watchdog) return;
-      this.#watchdog = true;
-      try {
-        const script = join(configDir, "restore-taskbar.ps1");
-        writeFileSync(script, restoreScript);
-        const command = `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "${script}" -dockPid ${process.pid} -state ${state} -dockHwnd ${this.#hwnd} -stateFile "${join(configDir, "taskbar-state.json")}"`;
-        // Wait for and validate the launcher: detached/ignored-stdio PowerShell can exit without a helper.
+  async #startWatchdog(state: number): Promise<boolean> {
+    if (this.#watchdog) return DockWindow.#writeHwndsFile(true);
+    try {
+      if (!DockWindow.#writeHwndsFile(true)) throw new Error("Could not persist dock HWNDs file");
+      const script = join(configDir, "restore-taskbar.ps1");
+      writeFileSync(script, restoreScript);
+      const hwnds = DockWindow.handles().map((h) => String(Number(h))).join(",") || String(Number(this.#hwnd));
+      const command = `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "${script}" -dockPid ${process.pid} -state ${state} -dockHwnd "${hwnds}" -stateFile "${join(configDir, "taskbar-state.json")}" -hwndFile "${HWNDS_FILE}"`;
+      // Bounded timeout prevents a hung WMI/PowerShell call from stalling the Explorer queue and shutdown.
       // WMI rejects CreateFlags here (return 21); ShowWindow=0 hides the independent watchdog.
-        void output([
-          "powershell.exe", "-NoProfile", "-Command",
-          `$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }; ` +
-          `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${command.replace(/'/g, "''")}'; ProcessStartupInformation = $si } | ConvertTo-Json -Compress`,
-        ]).then(({ code, stdout }) => {
-              if (code !== 0 || JSON.parse(stdout).ReturnValue !== 0) throw new Error(`Watchdog launch failed: ${code} ${stdout}`);
-        }).catch(error => console.error("[dock] watchdog", error));
-      } catch (error) {
-        console.error("[dock] watchdog", error);
-      }
+      const { code, stdout } = await output([
+        "powershell.exe", "-NoProfile", "-Command",
+        `$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }; ` +
+        `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${command.replace(/'/g, "''")}'; ProcessStartupInformation = $si } | ConvertTo-Json -Compress`,
+      ], 6000);
+      const parsed = JSON.parse(stdout.trim()) as { ReturnValue?: number };
+      if (code !== 0 || parsed.ReturnValue !== 0) throw new Error(`Watchdog launch failed: ${code} ${stdout}`);
+      this.#watchdog = true;
+      return true;
+    } catch (error) {
+      console.error("[dock] watchdog", error);
+      this.#watchdog = false;
+      return false;
+    }
   }
 
   #restoreTaskbar() {
@@ -595,15 +1008,34 @@ export class DockWindow {
     this.#taskbar = null;
     this.#enqueue(async () => {
       if (taskbar.restored) return;
-      // Null: the hide ended before changing anything (see #hideTaskbar).
-      if (taskbar.state !== null) {
-        // Disposed, the dock is quitting: its window may have closed, and Tarve answers no request then.
-        if (this.#disposed) setTaskbarState(taskbar.state);
-        else await this.#setTaskbarState(stateOf(taskbar.state));
-        // A plain ShowWindow, on a worker: the snapshot goes once the taskbar is back.
-        await showWindowOffThread(taskbar.hwnd, SW_SHOWNA);
-        this.#restored = taskbar.hwnd;
-        rmSync(SNAPSHOT, { force: true });
+      // Only restore Explorer when hide actually reached the ready state (watchdog + snapshot succeeded).
+      if (taskbar.ready && taskbar.state !== null) {
+        let restoredOk = false;
+        try {
+          // Disposed, the dock is quitting: its window may have closed, and Tarve answers no request then.
+          if (this.#disposed) setTaskbarState(taskbar.state);
+          else await this.#setTaskbarState(stateOf(taskbar.state));
+          // A plain ShowWindow, on a worker: the snapshot goes once the taskbar is back.
+          await showWindowOffThread(taskbar.hwnd, SW_SHOWNA);
+          const hidden = new Set(this.#hiddenSecondaries);
+          this.#hiddenSecondaries.clear();
+          this.#restoredSecondaries = hidden;
+          if (hidden.size) {
+            for (const secondary of explorerSecondaryTrays()) {
+              const m = monitorOf(secondary).monitor;
+              if (hidden.has(`${m.left},${m.top}`)) await showWindowOffThread(secondary, SW_SHOWNA);
+            }
+          }
+          this.#restored = taskbar.hwnd;
+          restoredOk = true;
+        } catch (error) {
+          // Keep snapshot + hwnd file intact so the watchdog restores Explorer on exit.
+          console.error("[dock] restore taskbar", error);
+        }
+        if (restoredOk) {
+          rmSync(SNAPSHOT, { force: true });
+          rmSync(HWNDS_FILE, { force: true });
+        }
       }
       taskbar.restored = true;
       this.#unrestored.delete(taskbar);
@@ -619,15 +1051,27 @@ export class DockWindow {
     const pending = [...this.#unrestored];
     this.#unrestored.clear();
     for (const taskbar of pending) taskbar.restored = true;
-    const last = pending.filter((taskbar) => taskbar.state !== null).pop();
-    // None got past its snapshot: Explorer's state was not changed.
+    const last = pending.filter((taskbar) => taskbar.ready && taskbar.state !== null).pop();
+    // None got past snapshot + watchdog: Explorer's state was not changed.
     if (!last || last.state === null) return;
     setTaskbarState(last.state);
     showWindow(last.hwnd, SW_SHOWNA);
+    const hidden = new Set(this.#hiddenSecondaries);
+    this.#hiddenSecondaries.clear();
+    this.#restoredSecondaries = hidden;
+    if (hidden.size) {
+      for (const secondary of explorerSecondaryTrays()) {
+        const m = monitorOf(secondary).monitor;
+        if (hidden.has(`${m.left},${m.top}`)) showWindow(secondary, SW_SHOWNA);
+      }
+    }
     this.#restored = last.hwnd;
     // A call still running on a worker may reach Explorer after these: the snapshot stays for the
     // watchdog, which gives the taskbar back once more after the exit.
-    if (!this.#queued) rmSync(SNAPSHOT, { force: true });
+    if (!this.#queued) {
+      rmSync(SNAPSHOT, { force: true });
+      rmSync(HWNDS_FILE, { force: true });
+    }
   }
 
   /** Explorer's taskbar, just shown again by #restoreTaskbar. */
@@ -643,9 +1087,16 @@ export class DockWindow {
     await this.#explorer;
     const tray = this.#restored;
     if (!tray) return;
+    const hidden = this.#restoredSecondaries;
     for (let waited = 0; waited < ms; waited += 50) {
       await new Promise((resolve) => setTimeout(resolve, 50));
       if (!isWindowVisible(tray)) await showWindowOffThread(tray, SW_SHOWNA);
+      if (hidden.size) {
+        for (const secondary of explorerSecondaryTrays()) {
+          const m = monitorOf(secondary).monitor;
+          if (hidden.has(`${m.left},${m.top}`) && !isWindowVisible(secondary)) await showWindowOffThread(secondary, SW_SHOWNA);
+        }
+      }
     }
   }
 
@@ -665,15 +1116,47 @@ export class DockWindow {
    */
   checkFullscreen() {
     if (this.#disposed) return false;
-    const fullscreen = !shellSurfaceInFront() && fullscreenAppActive(this.#hwnd);
+    let fullscreen = false;
+    const fg = foregroundWindow();
+    const ownOnMonitor =
+      !!fg &&
+      isOwnTaskbarWindow(fg) &&
+      (() => {
+        const dm = monitorOf(this.#hwnd).monitor;
+        const fm = monitorOf(fg).monitor;
+        return dm.left === fm.left && dm.top === fm.top;
+      })();
+    if (ownOnMonitor) {
+      this.#fullscreenHwnd = null;
+      fullscreen = false;
+    } else if (!shellSurfaceInFront(true, this.#hwnd)) {
+      const fgFull = fullscreenWindowOnMonitor(this.#hwnd);
+      if (fgFull) {
+        this.#fullscreenHwnd = fgFull;
+        fullscreen = true;
+      } else if (
+        this.#fullscreenHwnd &&
+        isWindowStillFullscreen(this.#fullscreenHwnd, this.#hwnd) &&
+        !hasNormalWindowAboveOnMonitor(this.#fullscreenHwnd, this.#hwnd)
+      ) {
+        fullscreen = true;
+      } else {
+        this.#fullscreenHwnd = null;
+        fullscreen = false;
+      }
+    }
     if (fullscreen !== this.#hiddenForFullscreen) {
       this.#hiddenForFullscreen = fullscreen;
-      // Nothing the dock draws can be seen now: pollers and timers rest until it returns.
-      setDockCovered(fullscreen);
+      // Pollers and timers rest only when every live dock is covered.
+      DockWindow.#syncDockCovered();
       this.#applyCloak();
       // With the dock still on top, Explorer does not take the app for full screen and shows its
       // own taskbar over it: it stays hidden in full screen too.
-      this.#rehideTaskbar();
+      if (this.#isPrimary) this.#rehideTaskbar();
+      else {
+        const primary = DockWindow.#primary;
+        if (primary) primary.#rehideTaskbar();
+      }
     }
     return fullscreen;
   }
@@ -690,7 +1173,7 @@ export class DockWindow {
   #applyCloak() {
     const on = this.#hiddenForFullscreen || this.#autoHidden;
     cloak(this.#hwnd, on);
-    DockWindow.#cloakListener?.(on);
+    if (this.#isPrimary) DockWindow.#cloakListener?.(on);
   }
 
   static #cloakListener: ((on: boolean) => void) | null = null;
@@ -698,14 +1181,14 @@ export class DockWindow {
   /** Tells `fn` whether the dock is cloaked, now and at each change: its glass window goes with it. */
   static onCloak(fn: (on: boolean) => void) {
     DockWindow.#cloakListener = fn;
-    const dock = DockWindow.#current;
+    const dock = DockWindow.#primary;
     if (dock) fn(dock.#hiddenForFullscreen || dock.#autoHidden);
   }
 
-  /** Physical px per logical px on the dock's screen. */
-  static scale(): number {
-    const dock = DockWindow.#current;
-    return dock ? dock.#scale : 1;
+  /** Physical px per logical px on the given dock's screen (defaults to primary). */
+  static scale(dock?: DockWindow | null): number {
+    const target = dock ?? DockWindow.#primary;
+    return target ? target.#scale : 1;
   }
 
   /**
@@ -741,23 +1224,23 @@ export class DockWindow {
     return this.#options.edge === "bottom" ? ABS_AUTOHIDE : state & ~ABS_AUTOHIDE;
   }
 
-  /** Explorer's taskbar state as ABS_* bits; with no answer from the shell, both off (as SHAppBarMessage's 0). */
+  /** Explorer's taskbar state as ABS_* bits; throws when the shell reports an error so hide aborts cleanly. */
   async #taskbarState() {
     const state = await this.#app.taskbarState();
-    if (state.error) console.error("[dock] taskbar state", state.error);
+    if (state.error) throw new Error(`taskbar state: ${state.error}`);
     return (state.autoHide ? ABS_AUTOHIDE : 0) | (state.alwaysOnTop ? ABS_ALWAYSONTOP : 0);
   }
 
-  /** Sets Explorer's taskbar state; Tarve leaves it alone when it already is so. */
+  /** Sets Explorer's taskbar state; throws on error so hide/restore can roll back or retain recovery files. */
   async #setTaskbarState(state: { autoHide: boolean; alwaysOnTop?: boolean }) {
     const answer = await this.#app.setTaskbarState(state);
-    if (answer.error) console.error("[dock] taskbar state", answer.error);
+    if (answer.error) throw new Error(`setTaskbarState: ${answer.error}`);
   }
 
   /** Explorer shows the taskbar again on its own (Start menu, notifications, Explorer restart). */
   #rehideTaskbar(force = false) {
     const taskbar = this.#taskbar;
-    if (!taskbar) return;
+    if (!taskbar || !taskbar.ready) return;
     // One re-hide waiting is enough for a burst of "shown again" events.
     if (this.#rehideQueued?.taskbar === taskbar) {
       this.#rehideQueued.force ||= force;
@@ -767,28 +1250,65 @@ export class DockWindow {
     this.#enqueue(async () => {
       if (this.#rehideQueued === request) this.#rehideQueued = null;
       // Given back since: the restore queued after this one does the rest.
-      if (this.#taskbar !== taskbar) return;
+      if (this.#taskbar !== taskbar || !taskbar.ready) return;
       const tray = explorerTray();
       if (tray && tray !== taskbar.hwnd) taskbar.hwnd = tray;
-      if (!tray || !(request.force || isWindowVisible(tray))) return;
+      const primaryNeedsHide = !!tray && (request.force || isWindowVisible(tray));
       // ABM_SETSTATE makes Explorer lay its taskbar out again, which shows it once more: only the
       // auto-hide bit is given, which Tarve sets only when it differs, or the two keep answering
       // each other (26 rounds in 30 s while the widgets window opened).
-      await this.#setTaskbarState({ autoHide: !!(this.#hiddenState(taskbar) & ABS_AUTOHIDE) });
-      // Async: a plain ShowWindow on Explorer's window waits for its busy thread (up to ~300 ms).
-      if (this.#taskbar === taskbar) showWindowAsync(tray, SW_HIDE);
+      if (primaryNeedsHide && tray) {
+        try {
+          await this.#setTaskbarState({ autoHide: !!(this.#hiddenState(taskbar) & ABS_AUTOHIDE) });
+        } catch (error) {
+          console.error("[dock] rehide taskbar state", error);
+        }
+        // Async: a plain ShowWindow on Explorer's window waits for its busy thread (up to ~300 ms).
+        if (this.#taskbar === taskbar && taskbar.ready) showWindowAsync(tray, SW_HIDE);
+      }
+      if (this.#taskbar !== taskbar || !taskbar.ready) return;
+      // Re-read active secondary monitors AFTER any await so monitors disabled meanwhile are not re-hidden.
+      const active = this.#options.hideSecondaryTaskbars ? DockWindow.activeSecondaryMonitors() : null;
+      if (!active) return;
+      let changedOrigins = false;
+      for (const h of explorerSecondaryTrays()) {
+        const m = monitorOf(h).monitor;
+        const origin = `${m.left},${m.top}`;
+        if (!active.has(origin) || !(request.force || isWindowVisible(h))) continue;
+        const wasHidden = this.#hiddenSecondaries.has(origin);
+        this.#hiddenSecondaries.add(origin);
+        if (!DockWindow.#writeHwndsFile()) {
+          if (!wasHidden) this.#hiddenSecondaries.delete(origin);
+          continue;
+        }
+        if (!wasHidden) changedOrigins = true;
+        showWindowAsync(h, SW_HIDE);
+      }
+      if (changedOrigins) {
+        for (const d of DockWindow.all()) if (!d.#isPrimary) void d.layout();
+      }
     });
   }
 
+  #scheduleVerifyReservation() {
+    clearTimeout(this.#verifyTimer);
+    const gen = ++this.#verifyGen;
+    this.#verifyTimer = setTimeout(() => {
+      this.#verifyTimer = undefined;
+      void this.#verifyReservation(gen);
+    }, 250);
+  }
+
   /**
-   * Checks, on every screens change, that the strip is really reserved: the work area must end
+   * Checks, after screens changes settle, that the strip is really reserved: the work area must end
    * where the strip starts. Explorer re-docks moved bars itself (ABN_POSCHANGED); one that dropped
    * the AppBar gets it registered anew, twice at most until the reservation holds again.
    */
-  async #verifyReservation() {
-    if (this.#reserved <= 0 || this.#disposed || this.#hiddenForFullscreen) return;
+  async #verifyReservation(gen: number) {
+    if (gen !== this.#verifyGen || this.#reserved <= 0 || this.#disposed || this.#hiddenForFullscreen) return;
+    if (this.#dockSettle || this.#placesQueued > 0) return this.#scheduleVerifyReservation();
     const screen = await this.#app.screen().catch(() => undefined);
-    if (!screen || this.#reserved <= 0 || this.#disposed) return;
+    if (gen !== this.#verifyGen || !screen || this.#reserved <= 0 || this.#disposed) return;
     const r = windowRect(this.#hwnd);
     const over = Math.round(this.#overlap * screen.scale);
     const w = screen.workArea;
@@ -806,9 +1326,9 @@ export class DockWindow {
   dispose() {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.#offShell();
-    this.#offScreens();
-    this.#offAppBar();
+    this.#verifyGen++;
+    clearTimeout(this.#verifyTimer);
+    clearTimeout(this.#placeVerifyTimer);
     clearTimeout(this.#redock);
     clearTimeout(this.#dockSettle);
     try {
@@ -816,18 +1336,34 @@ export class DockWindow {
     } catch {
       // The window is already gone, and its AppBar with it.
     }
-    this.#restoreTaskbar();
+    const hadTaskbar = this.#isPrimary && !!this.#taskbar;
+    if (!this.#isPrimary) this.#offExit();
+    DockWindow.#all.delete(this);
+    if (DockWindow.#primary === this) DockWindow.#primary = null;
+    if (this.#windowId !== "main") DockWindow.#windowIds.delete(this.#windowId);
+    const primary = DockWindow.#primary;
+    if (primary && primary.#taskbar) {
+      DockWindow.#writeHwndsFile();
+    } else if (DockWindow.#all.size === 0 && !hadTaskbar && !existsSync(SNAPSHOT)) {
+      rmSync(HWNDS_FILE, { force: true });
+    }
+    DockWindow.#syncDockCovered();
+    if (!this.#isPrimary && primary) primary.syncSecondaryTrays();
+    this.#offShell();
+    this.#offScreens();
+    this.#offAppBar();
+    if (this.#isPrimary) this.#restoreTaskbar();
   }
 
-    /** The first of `ids` whose dock node holds the point (window coordinates, logical px), or null. */
-      static nodeAt(ids: readonly string[], x: number, y: number): string | null {
-        const dock = DockWindow.#current;
-        if (!dock) return null;
-        const boxes = dock.#app.layout([...ids]);
-        for (const id of ids) {
-          const b = boxes?.[id];
-          if (b && x >= b.x && x < b.x + b.borderWidth && y >= b.y && y < b.y + b.borderHeight) return id;
-        }
-        return null;
+  /** The first of `ids` whose dock node holds the point (window coordinates, logical px), or null. */
+  static nodeAt(ids: readonly string[], x: number, y: number, barId?: string): string | null {
+    for (const dock of DockWindow.#searchFor(barId)) {
+      const boxes = dock.#app.layout([...ids]);
+      for (const id of ids) {
+        const b = boxes?.[id];
+        if (b && x >= b.x && x < b.x + b.borderWidth && y >= b.y && y < b.y + b.borderHeight) return id;
       }
+    }
+    return null;
+  }
 }

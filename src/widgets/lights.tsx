@@ -112,42 +112,57 @@ export function SongLight(props: { center: number }) {
   );
 }
 
-const pointer = store({ x: 0, on: false });
-let stopWatching: (() => void) | undefined;
+const pointers = store<Record<string, { x: number; on: boolean }>>({});
+const stopWatchers = new Map<string, () => void>();
 
-function pointerGone() {
-  stopWatching?.();
-  stopWatching = undefined;
-  pearlPointerGone();
-  if (pointer.on) pointer.on = false;
+function pointerGone(barId: string, isPrimary: boolean) {
+  stopWatchers.get(barId)?.();
+  stopWatchers.delete(barId);
+  if (isPrimary) pearlPointerGone();
+  if (pointers[barId]?.on) pointers[barId] = { x: pointers[barId]!.x, on: false };
+}
+
+/** Releases per-bar pointer light state and watcher when a secondary bar is disposed. */
+export function disposePointerLight(barId: string) {
+  stopWatchers.get(barId)?.();
+  stopWatchers.delete(barId);
+  delete pointers[barId];
 }
 
 /** On the bar: follows the pointer along it. */
-export function pointerLightProps() {
-  if (pearlBar())
+export function pointerLightProps(barId = "primary", isPrimary = true) {
+  if (pearlBar()) {
+    if (!isPrimary) return {};
     return {
       onPointerMove: (p: { x: number; y: number }) => {
         pearlPointer(p.x, p.y);
-        stopWatching ??= whenPointerGone(pointerGone);
+        if (!stopWatchers.has(barId)) {
+          const stop = whenPointerGone(() => pointerGone(barId, true));
+          if (stop) stopWatchers.set(barId, stop);
+        }
       },
-      onPointerLeave: pointerGone,
+      onPointerLeave: () => pointerGone(barId, true),
     };
+  }
   if (!lightBar() || !config.pointerLight || dockVertical()) return {};
   return {
     onPointerMove: (p: { x: number }) => {
-      pointer.x = p.x;
-      pointer.on = true;
-      stopWatching ??= whenPointerGone(pointerGone);
+      pointers[barId] = { x: p.x, on: true };
+      if (!stopWatchers.has(barId)) {
+        const stop = whenPointerGone(() => pointerGone(barId, false));
+        if (stop) stopWatchers.set(barId, stop);
+      }
     },
-    onPointerLeave: pointerGone,
+    onPointerLeave: () => pointerGone(barId, false),
   };
 }
 
 const POINTER_REACH = 110;
 
 /** The pointer's light on the bar's top edge. */
-export function PointerLight() {
+export function PointerLight(props: { barId?: string } = {}) {
   if (!lightBar() || !config.pointerLight || dockVertical()) return null;
+  const state = pointers[props.barId ?? "primary"];
   return (
     <View
       style={{
@@ -155,8 +170,8 @@ export function PointerLight() {
         top: 0,
         left: -POINTER_REACH,
         width: 2 * POINTER_REACH,
-        opacity: pointer.on ? 1 : 0,
-        transform: `translateX(${Math.round(pointer.x)}px)`,
+        opacity: state?.on ? 1 : 0,
+        transform: `translateX(${Math.round(state?.x ?? 0)}px)`,
         transition: { opacity: { duration: 220, easing: "easeOut" }, transform: { duration: 60, easing: "easeOut" } },
       }}
     />

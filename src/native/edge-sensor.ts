@@ -95,13 +95,23 @@ export class EdgeSensor {
     return this.#hwnd;
   }
 
-  /** Shows it over `rect` (physical px), above the other topmost windows. */
-  show(rect: Rect) {
-    if (this.#at && sameRect(this.#at, rect)) return;
+  /** Shows it over `rect` (physical px), above the other topmost windows; returns false if SetWindowPos fails. */
+  show(rect: Rect): boolean {
+    if (this.#at && sameRect(this.#at, rect)) return true;
+    const ok = !!U.SetWindowPos(
+      this.#hwnd,
+      HWND_TOPMOST,
+      rect.left,
+      rect.top,
+      rect.right - rect.left,
+      rect.bottom - rect.top,
+      SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+    );
+    if (!ok) return false;
     this.#at = rect;
     const p = cursorPos();
     this.#last = { ...p, time: moveTime(p.x, p.y) };
-    U.SetWindowPos(this.#hwnd, HWND_TOPMOST, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+    return true;
   }
 
   /** Whether `p` (physical px) is on it while it is shown. */

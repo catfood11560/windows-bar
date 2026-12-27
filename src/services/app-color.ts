@@ -15,7 +15,7 @@ import {
 import { foregroundApp } from "./windows";
 import { onConfigSaved } from "../config";
 import { dockEdge } from "./taskbar-prefs";
-import { dockCovered, onDockCoveredChange } from "./poller";
+import { primaryDockCovered, onPrimaryDockCoveredChange } from "./poller";
 import { HSHELL, onShellEvent, SPI_SETDESKWALLPAPER, SPI_SETWORKAREA, watchScrolled } from "../native/shell-events";
 
 type RGB = [number, number, number];
@@ -138,7 +138,7 @@ export function watchAppColor(dock: () => HWND | null, enabled: () => boolean, p
   // re-check. Only while the option is
   // on (re-checked when the settings are saved); behind a full-screen app nothing runs (each read
   // makes DWM copy the screen back, ~4 ms a pixel) and the colour is kept for when the dock returns.
-  const active = () => enabled() && !dockCovered();
+  const active = () => enabled() && !primaryDockCovered();
   let last = 0;
   // One read at a time, so colours apply in the order they were read; one asked for meanwhile
   // runs after it.
@@ -207,7 +207,7 @@ export function watchAppColor(dock: () => HWND | null, enabled: () => boolean, p
   offConfig?.();
   offConfig = onConfigSaved(sync);
   offCovered?.();
-  offCovered = onDockCoveredChange(sync);
+  offCovered = onPrimaryDockCoveredChange(sync);
   sync();
 }
 /** Burst sampling rate (what the old fixed timer ran at). */

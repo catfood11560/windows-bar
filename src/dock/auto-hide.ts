@@ -1,10 +1,10 @@
 import type { AppHandle } from "@tarve/core";
 import { config, onConfigSaved } from "../config";
 import { cursorPos, monitorOf, mouseButtonDown, windowRect, type Rect } from "../native/win32";
-import { shellSurfaceInFront, type DockWindow } from "../native/dock-window";
-import { EdgeSensor, primaryMonitor } from "../native/edge-sensor";
+import { DockWindow, shellSurfaceInFront } from "../native/dock-window";
+import { EdgeSensor } from "../native/edge-sensor";
 import { onShellEvent, watchCapturedMoves, watchPointerLeave, watchPointerMoves, type ShellEvent } from "../native/shell-events";
-import { dockCovered, onDockCoveredChange } from "../services/poller";
+import { dockAway, dockCovered, onDockCoveredChange } from "../services/poller";
 import { dockEdge, onTaskbarPrefsChange } from "../services/taskbar-prefs";
 import { dockUi } from "./state";
 import { onSurfaceChange } from "./surfaces";
@@ -15,18 +15,30 @@ const EDGE_PX = 2;
 const delayOf = (ms: unknown) => Math.max(0, Number(ms) || 0);
 
 let cloakTimer: ReturnType<typeof setTimeout> | undefined;
+let cloaked = false;
 
-function hide(dock: DockWindow) {
+function hide() {
   dockUi.autoHidden = true;
   clearTimeout(cloakTimer);
   // Once the animation has run the window is cloaked: not drawn and the pointer goes through it.
   const ms = config.autoHideAnimation === "none" ? 0 : delayOf(config.autoHideDuration);
-  cloakTimer = setTimeout(() => dockUi.autoHidden && dock.setAutoHidden(true), ms);
+  if (ms === 0) {
+    cloaked = true;
+    for (const d of DockWindow.all()) d.setAutoHidden(true);
+    return;
+  }
+  cloaked = false;
+  cloakTimer = setTimeout(() => {
+    if (!dockUi.autoHidden) return;
+    cloaked = true;
+    for (const d of DockWindow.all()) d.setAutoHidden(true);
+  }, ms);
 }
 
-function show(dock: DockWindow) {
+function show() {
   clearTimeout(cloakTimer);
-  dock.setAutoHidden(false);
+  cloaked = false;
+  for (const d of DockWindow.all()) d.setAutoHidden(false);
   dockUi.autoHidden = false;
 }
 
@@ -36,11 +48,13 @@ let busy: () => boolean = () => false;
 let enabled = false;
 /** What auto-hide listens to while it is on. */
 let offs: (() => void)[] = [];
-let sensor: EdgeSensor | undefined;
+/** One edge sensor per live dock window (keyed by barId). */
+const sensors = new Map<string, EdgeSensor>();
 let hideTimer: ReturnType<typeof setTimeout> | undefined;
 /** The hide delay ran out: the next check hides the dock unless something keeps it. */
 let hideDue = false;
 let revealTimer: ReturnType<typeof setTimeout> | undefined;
+let revealSensorHwnd = 0;
 let stopRevealWatch: (() => void) | undefined;
 let following: (() => void) | null = null;
 let stopFollowing: (() => void) | undefined;
@@ -83,14 +97,97 @@ function zoneOf(dock: DockWindow): "window" | "gap" | "off" {
   return gap ? "gap" : "off";
 }
 
-/** The last EDGE_PX physical px of the dock's monitor (the primary display) on the edge it sits on, along that whole edge. */
-function edgeStrip(): Rect {
-  const m = primaryMonitor();
+/** The last EDGE_PX physical px of `dock`'s monitor on the edge it sits on, along that whole edge. */
+function edgeStripFor(dock: DockWindow): Rect {
+  const m = monitorOf(dock.hwnd).monitor;
   const edge = dockEdge();
   if (edge === "top") return { ...m, bottom: m.top + EDGE_PX };
   if (edge === "left") return { ...m, right: m.left + EDGE_PX };
   if (edge === "right") return { ...m, left: m.right - EDGE_PX };
   return { ...m, top: m.bottom - EDGE_PX };
+}
+
+function hideSensors() {
+  for (const s of sensors.values()) s.hide();
+}
+
+function disposeSensors() {
+  for (const s of sensors.values()) s.dispose();
+  sensors.clear();
+  revealSensorHwnd = 0;
+}
+
+function ensureSensorsForHide(): boolean {
+  const live = DockWindow.all();
+  const away = dockAway();
+  const targets = away ? [] : live.filter((d) => !d.hiddenForFullscreen);
+  if (!targets.length) return true;
+  let shownCount = 0;
+  for (const d of targets) {
+    try {
+      let s = sensors.get(d.barId);
+      if (!s) {
+        let created!: EdgeSensor;
+        created = new EdgeSensor(() => touched(created.hwnd));
+        s = created;
+        sensors.set(d.barId, s);
+      }
+      if (s.show(edgeStripFor(d))) shownCount++;
+    } catch (error) {
+      console.error("[auto-hide] failed to create edge sensor", d.barId, error);
+    }
+  }
+  if (shownCount < targets.length) {
+    hideSensors();
+    return false;
+  }
+  return true;
+}
+
+function syncSensors() {
+  const live = DockWindow.all();
+  const liveIds = new Set(live.map((d) => d.barId));
+  for (const [barId, s] of [...sensors.entries()]) {
+    if (liveIds.has(barId)) continue;
+    if (revealSensorHwnd === s.hwnd) cancelReveal();
+    s.dispose();
+    sensors.delete(barId);
+  }
+  const away = dockAway();
+  let shownCount = 0;
+  let neededCount = 0;
+  for (const d of live) {
+    if (away || d.hiddenForFullscreen) {
+      const existing = sensors.get(d.barId);
+      if (existing) {
+        if (revealSensorHwnd === existing.hwnd) cancelReveal();
+        existing.hide();
+      }
+      continue;
+    }
+    neededCount++;
+    try {
+      let s = sensors.get(d.barId);
+      if (!s) {
+        let created!: EdgeSensor;
+        created = new EdgeSensor(() => touched(created.hwnd));
+        s = created;
+        sensors.set(d.barId, s);
+      }
+      if (s.show(edgeStripFor(d))) shownCount++;
+    } catch (error) {
+      console.error("[auto-hide] failed to show edge sensor", d.barId, error);
+    }
+  }
+  watchDrags(shownCount > 0);
+  if (shownCount === 0) cancelReveal();
+  // Never leave bars auto-hidden if any uncovered monitor failed to activate its edge sensor.
+  if (dockUi.autoHidden && neededCount > 0 && shownCount < neededCount) {
+    show();
+    cancelReveal();
+    watchDrags(false);
+    hideSensors();
+  }
 }
 
 function cancelHide() {
@@ -102,6 +199,7 @@ function cancelHide() {
 function cancelReveal() {
   clearTimeout(revealTimer);
   revealTimer = undefined;
+  revealSensorHwnd = 0;
   stopRevealWatch?.();
   stopRevealWatch = undefined;
 }
@@ -133,7 +231,13 @@ function watchDrags(on: boolean) {
 }
 
 function dragged() {
-  if (sensor?.contains(cursorPos())) touched();
+  const p = cursorPos();
+  for (const s of sensors.values()) {
+    if (s.contains(p)) {
+      touched(s.hwnd);
+      return;
+    }
+  }
 }
 
 /** A move made while a press of the dock's is held off it: a release it never got (lost capture) shows here. */
@@ -151,38 +255,49 @@ function evaluate() {
     follow(null);
     watchLeave(0);
     watchDrags(false);
-    if (dockUi.autoHidden) show(dock);
-    sensor?.hide();
+    if (dockUi.autoHidden) show();
+    hideSensors();
     return;
   }
   if (dockUi.autoHidden) {
     cancelHide();
     follow(null);
     watchLeave(0);
-    // Over a full-screen app the dock is cloaked and the edge brings nothing back, as with the taskbar.
-    const covered = dockCovered();
-    watchDrags(!covered);
-    if (covered) {
-      cancelReveal();
-      sensor?.hide();
-    } else sensor?.show(edgeStrip());
+    // Over a full-screen app each bar's own edge sensor stays hidden; other monitors remain reachable.
+    syncSensors();
     return;
   }
   cancelReveal();
   watchDrags(false);
-  sensor?.hide();
-  // Cloaked over a full-screen app, the dock has no pointer on it.
-  const zone = dockCovered() ? "off" : zoneOf(dock);
+  hideSensors();
+  // Cloaked over a full-screen app (or session locked/display off), the dock has no pointer on it.
+  const live = DockWindow.all();
+  let activeDock = dock;
+  let zone: "window" | "gap" | "off" = "off";
+  if (!dockAway()) {
+    for (const d of live) {
+      if (d.hiddenForFullscreen) continue;
+      const z = zoneOf(d);
+      if (z === "window") {
+        zone = "window";
+        activeDock = d;
+        break;
+      }
+      if (z === "gap") {
+        zone = "gap";
+        activeDock = d;
+      }
+    }
+  }
   const holding = isHeld();
-  watchLeave(zone === "window" ? dock.hwnd : 0);
+  watchLeave(zone === "window" ? activeDock.hwnd : 0);
   // No window of the dock's is in the gap to tell where the pointer goes.
   follow(zone === "gap" ? evaluate : zone === "off" && holding ? released : null);
   if (zone !== "off" || holding) return cancelHide();
   if (hideDue) {
     hideDue = false;
-    // Made before the dock leaves: it is what brings the dock back.
-    sensor ??= new EdgeSensor(touched);
-    hide(dock);
+    if (!ensureSensorsForHide()) return;
+    hide();
     return evaluate();
   }
   hideTimer ??= setTimeout(() => {
@@ -192,25 +307,27 @@ function evaluate() {
   }, delayOf(config.autoHideHideDelay));
 }
 
-/** The pointer moved onto the strip at the screen edge. */
-function touched() {
+/** The pointer moved onto the strip at a screen edge. */
+function touched(sensorHwnd: number) {
   if (!enabled || !dockUi.autoHidden || revealTimer) return;
   const ms = delayOf(config.autoHideShowDelay);
   if (!ms) return reveal();
+  revealSensorHwnd = sensorHwnd;
   revealTimer = setTimeout(() => {
     revealTimer = undefined;
+    revealSensorHwnd = 0;
     stopRevealWatch?.();
     stopRevealWatch = undefined;
     reveal();
   }, ms);
   // Leaving the strip before the delay ran out calls the reveal off.
-  if (sensor) stopRevealWatch = watchPointerLeave(sensor.hwnd);
+  stopRevealWatch = watchPointerLeave(sensorHwnd);
 }
 
 function reveal() {
   const dock = dockOf();
   if (!enabled || !dock || !dockUi.autoHidden || dockCovered()) return;
-  show(dock);
+  show();
   evaluate();
 }
 
@@ -222,7 +339,7 @@ function onShell(event: ShellEvent) {
     stopLeaveWatch = undefined;
     leaveOwner = 0;
     evaluate();
-  } else if (event.owner === sensor?.hwnd) {
+  } else if (revealSensorHwnd && event.owner === revealSensorHwnd) {
     stopRevealWatch = undefined;
     cancelReveal();
   }
@@ -234,6 +351,7 @@ function enable() {
     onShellEvent(onShell),
     onSurfaceChange(evaluate),
     onDockCoveredChange(evaluate),
+    DockWindow.onFullscreenChange(evaluate),
     onTaskbarPrefsChange(evaluate),
     app.onScreensChange(() => evaluate()),
     // pointerEvents (main.tsx): the dock's presses and releases.
@@ -255,10 +373,10 @@ function disable() {
   watchLeave(0);
   watchDrags(false);
   held = false;
-  sensor?.dispose();
-  sensor = undefined;
+  cloaked = false;
+  disposeSensors();
   const dock = dockOf();
-  if (dock && dockUi.autoHidden) show(dock);
+  if (dock && dockUi.autoHidden) show();
 }
 
 function sync() {
@@ -285,6 +403,21 @@ export function startAutoHide(handle: AppHandle, dock: () => DockWindow | undefi
   busy = isBusy;
   onConfigSaved(sync);
   sync();
+}
+
+/** Registers a secondary bar window so drags starting on it keep auto-hide revealed. */
+export function registerAutoHideHandle(handle: AppHandle): () => void {
+  return handle.onEvent((event) => {
+    if (event.type !== "pointer" || event.phase === "wheel") return;
+    held = event.phase === "down" && !dockUi.autoHidden;
+    evaluate();
+  });
+}
+
+/** Syncs auto-hide cloak state onto a newly attached dock and updates edge sensors across live bars. */
+export function syncAutoHideForDock(dock?: DockWindow) {
+  if (dock) dock.setAutoHidden(enabled && dockUi.autoHidden && cloaked);
+  if (enabled) evaluate();
 }
 
 /** Hover on the dock's root (Dock.tsx, only while auto-hide is on): the pointer came onto its window or left it. */

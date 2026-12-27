@@ -1,6 +1,8 @@
 import { View, Window, store, type AppHandle, type ScreenInfo } from "@tarve/core";
 import { config } from "../config";
-import { WIDGET_DRAG, dockUi, widgetDrag } from "../dock/state";
+import { WIDGET_DRAG, dockUi, widgetDrag, widgetsOf } from "../dock/state";
+import { resetCurrentBar, setCurrentBar, type BarRole } from "../dock/bar-context";
+import { setRenderScale } from "../native/shell-icon";
 import { DockWindow } from "../native/dock-window";
 import { POPUP_RENDERER, surfaceChanged } from "../dock/surfaces";
 import { mountWidget } from "../widgets/host";
@@ -22,13 +24,22 @@ const TITLE = "WindowsBar Peek";
 const DELAY = 300;
 const GAP = 8;
 
-const peek = store({ id: "" });
+interface PeekTarget {
+  id: string;
+  role: BarRole;
+  barId: string;
+}
+
+const sameTarget = (a: PeekTarget | null, b: PeekTarget | null) =>
+  !!a && !!b && a.id === b.id && a.role === b.role && a.barId === b.barId;
+
+const peek = store({ id: "", role: "main" as BarRole, barId: "primary" });
 
 const popup = createPopup();
 let handle: AppHandle | undefined;
 let shown = false;
 let overPeek = false;
-let hovered = "";
+let hovered: PeekTarget | null = null;
 let size = { width: 0, height: 0 };
 let scale = 1;
 let area = { x: 0, y: 0, width: 1920, height: 1080 };
@@ -36,9 +47,22 @@ let showTimer: ReturnType<typeof setTimeout> | undefined;
 let leaveTimer: ReturnType<typeof setTimeout> | undefined;
 
 function PeekView() {
+  const isSecondary = peek.barId !== "primary";
+  setRenderScale(isSecondary ? scale : 0);
+  setCurrentBar({
+    barId: peek.barId,
+    role: peek.role,
+    widgets: widgetsOf(peek.role),
+    monitorKey: isSecondary ? peek.barId.replace(/^secondary:/, "") : "0,0",
+    scale,
+  });
+  queueMicrotask(() => {
+    setRenderScale(0);
+    resetCurrentBar();
+  });
   // This window draws the widget in full (see widgets/form.ts).
   setFullForm(true);
-  const instance = config.widgets.find((w) => w.id === peek.id);
+  const instance = widgetsOf(peek.role).find((w) => w.id === peek.id);
   const widget = instance ? mountWidget(instance) : undefined;
   const WidgetView = widget?.definition.View;
   return (
@@ -89,7 +113,7 @@ function place() {
   if (!handle || !size.width || !peek.id) return;
   const width = Math.ceil(size.width * scale);
   const height = Math.ceil(size.height * scale);
-  const center = DockWindow.nodeCenter(WIDGET_DRAG + peek.id) ?? DockWindow.along(cursorPos(), area);
+  const center = DockWindow.nodeCenter(WIDGET_DRAG + peek.id, peek.barId) ?? DockWindow.along(cursorPos(), area);
   const { x, y } = DockWindow.placePopup(width, height, Math.round(GAP * scale), area, center);
   popup.place({ x, y, width, height }, scale);
 }
@@ -103,20 +127,24 @@ function screenAt(screens: ScreenInfo[], p: { x: number; y: number } | null) {
   return hit || screens.find((s) => s.primary) || screens[0];
 }
 
-async function open(id: string) {
-  if (!handle || blocked() || hovered !== id) return;
+async function open(target: PeekTarget) {
+  if (!handle || blocked() || !sameTarget(hovered, target)) return;
+  if (!widgetsOf(target.role).some((w) => w.id === target.id)) return hidePeek();
   const { screens, cursor } = await handle.screens();
-  if (hovered !== id) return;
+  if (!sameTarget(hovered, target)) return;
+  if (!widgetsOf(target.role).some((w) => w.id === target.id)) return hidePeek();
   const screen = screenAt(screens, cursor);
   if (screen) {
     scale = screen.scale || 1;
     area = { x: screen.workArea.x, y: screen.workArea.y, width: screen.workArea.width, height: screen.workArea.height };
   }
-  const switching = peek.id !== id;
-  peek.id = id;
+  const switching = peek.id !== target.id || peek.role !== target.role || peek.barId !== target.barId;
+  peek.id = target.id;
+  peek.role = target.role;
+  peek.barId = target.barId;
   // A new widget lays out (onSize) before the window moves, so it never shows at the old size.
   setTimeout(() => {
-    if (hovered !== id || peek.id !== id || blocked()) return;
+    if (!sameTarget(hovered, target) || peek.id !== target.id || peek.role !== target.role || peek.barId !== target.barId || blocked()) return;
     shown = true;
     surfaceChanged();
     place();
@@ -158,7 +186,7 @@ onShellEvent((event) => {
   if (event.type !== "pointerLeft" || !watching.has(event.owner)) return;
   watching.delete(event.owner);
   if (event.owner === peekHwnd()) overPeek = false;
-  else hovered = "";
+  else hovered = null;
   scheduleLeave();
 });
 
@@ -167,7 +195,7 @@ export function hidePeek() {
   clearTimeout(showTimer);
   clearTimeout(leaveTimer);
   stopWatching();
-  hovered = "";
+  hovered = null;
   overPeek = false;
   if (!shown) return;
   shown = false;
@@ -180,20 +208,21 @@ export function peekOpen() {
 }
 
 /** The pointer entered (or left) the dock widget `id`; another peek already up switches at once. */
-export function peekWidget(id: string, over: boolean) {
+export function peekWidget(id: string, over: boolean, role: BarRole = "main", barId = "primary") {
+  const target: PeekTarget = { id, role, barId };
   if (!over) {
-    if (hovered !== id) return;
-    hovered = "";
+    if (!sameTarget(hovered, target)) return;
+    hovered = null;
     clearTimeout(showTimer);
     scheduleLeave();
     return;
   }
-  watchLeave(Number(DockWindow.handle() ?? 0));
-  if (hovered === id) return;
-  hovered = id;
+  watchLeave(Number(DockWindow.byBarId(barId)?.hwnd ?? DockWindow.forPoint()?.hwnd ?? DockWindow.handle() ?? 0));
+  if (sameTarget(hovered, target)) return;
+  hovered = target;
   clearTimeout(showTimer);
   clearTimeout(leaveTimer);
-  showTimer = setTimeout(() => void open(id), shown ? 0 : DELAY);
+  showTimer = setTimeout(() => void open(target), shown ? 0 : DELAY);
 }
 
 export async function initWidgetPeek(app: AppHandle) {

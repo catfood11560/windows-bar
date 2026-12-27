@@ -61,10 +61,9 @@ export function devicePx(logical: number, even = false) {
  * device px. The view lays out in whole logical px: at 125 % a 48 + 2 strip was a 63 px window
  * holding 62.5 px of content, and the screen's last row showed the wallpaper half through.
  */
-export function stripOverlapPx() {
+export function stripOverlapPx(scale = systemScale()) {
   // The full bar's strip is the bar alone; a floating dock's adds its margins.
   const thickness = barHeight() + (config.mode === "full" ? 0 : 2 * (Number(config.bottomMargin) || 0));
-  const scale = systemScale();
   for (let total = Math.ceil(thickness + 2); total <= thickness + 10; total++) {
     if (Math.abs(total * scale - Math.round(total * scale)) < 0.01) return total - thickness;
   }
@@ -75,9 +74,9 @@ export function stripOverlapPx() {
  * How far the dock's window reaches over the app: the same in every material, as another thickness
  * docks the bar again, which moves it and the windows above.
  */
-export function windowOverlapPx() {
+export function windowOverlapPx(scale = systemScale()) {
   const follows = config.mode === "full" ? config.fullFollowsApp : config.stripFollowsApp;
-  return follows && reservesSpace() && taskbarPrefs.edge === "bottom" ? stripOverlapPx() : 0;
+  return follows && reservesSpace() && taskbarPrefs.edge === "bottom" ? stripOverlapPx(scale) : 0;
 }
 
 /**

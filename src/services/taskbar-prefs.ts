@@ -218,3 +218,8 @@ function readMultiMonMode(): 0 | 1 | 2 {
 export function buttonsOnOwnDisplayOnly(): boolean {
   return taskbarPrefs.mmEnabled && taskbarPrefs.mmMode === 2;
 }
+
+/** Whether secondary monitor bars should be shown based on config and Windows' MMTaskbarEnabled. */
+export function multiMonitorActive(): boolean {
+  return config.multiMonitor === "all" || (config.multiMonitor === "system" && taskbarPrefs.mmEnabled);
+}

@@ -118,18 +118,38 @@ export interface Rect {
 
 const wide = (s: string) => Buffer.from(`${s}\0`, "utf16le");
 const trayClass = wide("Shell_TrayWnd");
+const secondaryTrayClass = wide("Shell_SecondaryTrayWnd");
 
 /**
  * Explorer's taskbar window. FindWindow("Shell_TrayWnd") is not enough: the dock's own tray
  * host registers a window of that class on top, so it would be found first.
  */
 export function explorerTray(): HWND | null {
+  const seen = new Set<number>();
   let h: HWND | null = null;
   while ((h = U.FindWindowExW(null, h, trayClass, null) as HWND | null)) {
-    U.GetWindowThreadProcessId(h, pidBytes);
-    if (pidBuf[0] !== process.pid) return h;
+    const id = Number(h);
+    if (seen.has(id)) break;
+    seen.add(id);
+    pidBuf[0] = 0;
+    if (U.GetWindowThreadProcessId(h, pidBytes) && pidBuf[0] !== process.pid) return h;
   }
   return null;
+}
+
+/** All Explorer secondary monitor taskbars (Shell_SecondaryTrayWnd). */
+export function explorerSecondaryTrays(): HWND[] {
+  const result: HWND[] = [];
+  const seen = new Set<number>();
+  let h: HWND | null = null;
+  while ((h = U.FindWindowExW(null, h, secondaryTrayClass, null) as HWND | null)) {
+    const id = Number(h);
+    if (seen.has(id)) break;
+    seen.add(id);
+    pidBuf[0] = 0;
+    if (U.GetWindowThreadProcessId(h, pidBytes) && pidBuf[0] !== process.pid) result.push(h);
+  }
+  return result;
 }
 
 function readRect(view: DataView, offset: number): Rect {
@@ -324,6 +344,74 @@ export async function taskbarStateAsync(): Promise<number> {
 }
 
 const frameBuf = new Int32Array(4);
+const FULLSCREEN_SKIP_CLASSES = new Set(["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]);
+
+function isWindowFullscreenOnMonitor(hwnd: HWND | null, dock: HWND): boolean {
+  if (!hwnd) return false;
+  pidBuf[0] = 0;
+  if (!U.GetWindowThreadProcessId(hwnd, pidBytes) || pidBuf[0] === process.pid) return false;
+  if (FULLSCREEN_SKIP_CLASSES.has(windowClass(hwnd))) return false;
+  // A game closing can stay in front for a moment, or for good, after its window is gone from the screen.
+  if (!isWindowVisible(hwnd) || isMinimized(hwnd) || isCloaked(hwnd)) return false;
+  // The shell's answer names no screen: a full-screen app on another display leaves this one alone.
+  const { monitor } = monitorOf(dock);
+  const { monitor: own } = monitorOf(hwnd);
+  if (own.left !== monitor.left || own.top !== monitor.top) return false; // another screen
+  // A maximized window with a title bar fills the work area, not the screen (with the taskbar on
+  // auto-hide they are the same). Borderless maximized windows (many games, players) are full screen.
+  const WS_CAPTION = 0xc00000;
+  if (U.IsZoomed(hwnd) && (Number(U.GetWindowLongPtrW(hwnd, -16 /* GWL_STYLE */)) & WS_CAPTION) === WS_CAPTION) return false;
+  if (dwmapi.symbols.DwmGetWindowAttribute(hwnd, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, new Uint8Array(frameBuf.buffer), 16) !== 0) {
+    U.GetWindowRect(hwnd, new Uint8Array(frameBuf.buffer));
+  }
+  return frameBuf[0]! <= monitor.left && frameBuf[1]! <= monitor.top && frameBuf[2]! >= monitor.right && frameBuf[3]! >= monitor.bottom;
+}
+
+/**
+ * Returns the foreground window if it currently covers `dock`'s monitor in full-screen mode,
+ * or null otherwise.
+ */
+export function fullscreenWindowOnMonitor(dock: HWND): HWND | null {
+  const fg = U.GetForegroundWindow() as HWND | null;
+  return fg && isWindowFullscreenOnMonitor(fg, dock) ? fg : null;
+}
+
+/** Whether `hwnd` itself is still visible and covering `dock`'s monitor in full-screen mode. */
+export function isWindowStillFullscreen(hwnd: HWND, dock: HWND): boolean {
+  return isWindowFullscreenOnMonitor(hwnd, dock);
+}
+
+/** Whether `hwnd` is one of this app's own visible taskbar windows (e.g. Gallery/Settings). */
+export function isOwnTaskbarWindow(hwnd: HWND | null): boolean {
+  if (!hwnd || !isWindowVisible(hwnd) || isMinimized(hwnd) || isCloaked(hwnd)) return false;
+  pidBuf[0] = 0;
+  if (!U.GetWindowThreadProcessId(hwnd, pidBytes) || pidBuf[0] !== process.pid) return false;
+  return ownTaskbarTitles.has(windowTitle(hwnd, true));
+}
+
+/**
+ * True when another visible, non-tool, non-shell window sits above `target` in z-order on `dock`'s
+ * monitor (meaning a previously full-screen window on that monitor is now occluded by a normal window).
+ */
+export function hasNormalWindowAboveOnMonitor(target: HWND, dock: HWND): boolean {
+  const { monitor } = monitorOf(dock);
+  let h = U.GetWindow(target, 3 /* GW_HWNDPREV */) as HWND | null;
+  for (let steps = 0; h && steps < 512; steps++, h = U.GetWindow(h, 3 /* GW_HWNDPREV */) as HWND | null) {
+    if (!isWindowVisible(h) || isMinimized(h) || isCloaked(h)) continue;
+    pidBuf[0] = 0;
+    if (!U.GetWindowThreadProcessId(h, pidBytes)) continue;
+    if (pidBuf[0] === process.pid && !ownTaskbarTitles.has(windowTitle(h, true))) continue;
+    if (FULLSCREEN_SKIP_CLASSES.has(windowClass(h))) continue;
+    const ex = Number(U.GetWindowLongPtrW(h, GWL_EXSTYLE));
+    if ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && !(ex & WS_EX_APPWINDOW)) continue;
+    const r = windowRect(h);
+    if (r.right - r.left <= 0 || r.bottom - r.top <= 0) continue;
+    const { monitor: own } = monitorOf(h);
+    if (own.left !== monitor.left || own.top !== monitor.top) continue;
+    return true;
+  }
+  return false;
+}
 
 /**
  * True while a full-screen app, game, video or presentation owns the screen `dock` is on: the
@@ -335,24 +423,7 @@ const frameBuf = new Int32Array(4);
 export function fullscreenAppActive(dock?: HWND | null): boolean {
   const fg = U.GetForegroundWindow() as HWND | null;
   if (!fg) return false;
-  U.GetWindowThreadProcessId(fg, pidBytes);
-  if (pidBuf[0] === process.pid) return false;
-  const cls = windowClass(fg);
-  if (cls === "Progman" || cls === "WorkerW" || cls === "Shell_TrayWnd") return false;
-  // A game closing can stay in front for a moment, or for good, after its window is gone from the screen.
-  if (!isWindowVisible(fg) || isMinimized(fg) || isCloaked(fg)) return false;
-  // The shell's answer names no screen: a full-screen app on another display leaves this one alone.
-  const { monitor } = monitorOf(dock ?? fg);
-  const { monitor: own } = monitorOf(fg);
-  if (own.left !== monitor.left || own.top !== monitor.top) return false; // another screen
-  // A maximized window with a title bar fills the work area, not the screen (with the taskbar on
-  // auto-hide they are the same). Borderless maximized windows (many games, players) are full screen.
-  const WS_CAPTION = 0xc00000;
-  if (U.IsZoomed(fg) && (Number(U.GetWindowLongPtrW(fg, -16 /* GWL_STYLE */)) & WS_CAPTION) === WS_CAPTION) return false;
-  if (dwmapi.symbols.DwmGetWindowAttribute(fg, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, new Uint8Array(frameBuf.buffer), 16) !== 0) {
-    U.GetWindowRect(fg, new Uint8Array(frameBuf.buffer));
-  }
-  return frameBuf[0]! <= monitor.left && frameBuf[1]! <= monitor.top && frameBuf[2]! >= monitor.right && frameBuf[3]! >= monitor.bottom;
+  return isWindowFullscreenOnMonitor(fg, dock ?? fg);
 }
 
 export const SW_HIDE = 0;
@@ -382,13 +453,13 @@ export function raiseTopmost(hwnd: HWND): Promise<number> {
 }
 
 /** ShowWindow for another process's window without waiting for its thread (it may be busy). */
-export function showWindowAsync(hwnd: HWND, cmd: number) {
-  U.ShowWindowAsync(hwnd, cmd);
+export function showWindowAsync(hwnd: HWND, cmd: number): boolean {
+  return !!U.ShowWindowAsync(hwnd, cmd);
 }
 
 /** ShowWindow on the user32 worker: it still waits for the window's thread, without holding this one. */
-export async function showWindowOffThread(hwnd: HWND, cmd: number) {
-  await userWorker().ShowWindow(hwnd, cmd);
+export async function showWindowOffThread(hwnd: HWND, cmd: number): Promise<boolean> {
+  return !!(await userWorker().ShowWindow(hwnd, cmd));
 }
 
 /** SetWindowPos on the user32 worker: for another thread's window it waits for that thread. */
@@ -496,7 +567,8 @@ export function listTaskbarWindows(allDesktops = false): TopWindow[] {
   enumCallback ??= new JSCallback(
     (hwnd: HWND) => {
       if (!U.IsWindowVisible(hwnd)) return 1;
-      U.GetWindowThreadProcessId(hwnd, pidBytes);
+      pidBuf[0] = 0;
+      if (!U.GetWindowThreadProcessId(hwnd, pidBytes)) return 1;
       const pid = pidBuf[0]!;
       const own = pid === process.pid;
       // GetWindowTextLength would message the dock's own windows (see windowTitle).
@@ -648,8 +720,9 @@ export function activateDesktop() {
 }
 
 export function windowPid(hwnd: HWND): number {
-  U.GetWindowThreadProcessId(hwnd, pidBytes);
-  return pidBuf[0]!;
+  if (!hwnd) return 0;
+  pidBuf[0] = 0;
+  return U.GetWindowThreadProcessId(hwnd, pidBytes) ? pidBuf[0]! : 0;
 }
 
 
@@ -681,7 +754,8 @@ export function closeWindow(hwnd: HWND) {
 export function storeAppId(frame: HWND): string {
   const core = U.FindWindowExW(frame, null, wide("Windows.UI.Core.CoreWindow"), null) as HWND | null;
   if (!core) return "";
-  U.GetWindowThreadProcessId(core, new Uint8Array(pidBuf.buffer));
+  pidBuf[0] = 0;
+  if (!U.GetWindowThreadProcessId(core, pidBytes) || !pidBuf[0]) return "";
   const handle = K.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pidBuf[0]!);
   if (!handle) return "";
   try {
@@ -696,11 +770,15 @@ export function storeAppId(frame: HWND): string {
 
 /**
  * The process that owns what a window shows: for a Store app frame (ApplicationFrameHost), the app
- * in its CoreWindow, not the frame host shared by every Store app; otherwise the window's own.
+ * in its CoreWindow, never the frame host shared by every Store app (returns 0 when the CoreWindow
+ * is absent, e.g. while minimized/suspended); otherwise the window's own.
  */
 export function appProcessOf(hwnd: HWND): number {
   const core = U.FindWindowExW(hwnd, null, wide("Windows.UI.Core.CoreWindow"), null) as HWND | null;
-  return windowPid(core ?? hwnd);
+  if (core) return windowPid(core);
+  const ownerPid = windowPid(hwnd);
+  if (/\\ApplicationFrameHost\.exe$/i.test(exePathOf(ownerPid))) return 0;
+  return ownerPid;
 }
 
 /**

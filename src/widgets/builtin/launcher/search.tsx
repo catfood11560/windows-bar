@@ -1,6 +1,7 @@
 import { Pressable, Text, View } from "@tarve/core";
 import { openRunDialog, openStartMenu } from "../../../native/desktop";
 import { launch } from "../../../services/windows";
+import { currentBar } from "../../../dock/bar-context";
 import { ui } from "../../../theme";
 import { HitReach, Tile, axisBox, iconLook, pressLook } from "../../ui";
 import { defineWidget } from "../../types";
@@ -56,14 +57,16 @@ export default defineWidget({
     ];
   },
   View({ ctx, preview }) {
+    const bar = currentBar();
+    const magnifyRowId = bar.barId === "primary" ? "dock" : bar.barId;
     const look = searchLook(ctx.config.width);
     const shown = look === "hidden" ? "icon" : look;
     const onClick = preview ? undefined : openStartMenu;
-    const grouped = !preview && inDockGroup(ctx.instanceId);
+    const grouped = !preview && inDockGroup(ctx.instanceId, bar.widgets);
 
     if (grouped && shown === "icon") {
       // One app slot, magnified with the icons like the Start button.
-      const magnify = magnifyStyles("dock", dockIndex(ctx.instanceId, 0), dockMetrics());
+      const magnify = magnifyStyles(magnifyRowId, dockIndex(ctx.instanceId, 0, bar.widgets, bar.barId), dockMetrics());
       const id = `search:${ctx.instanceId}`;
       return (
         <Pressable

@@ -1,19 +1,27 @@
 import { onShellEvent } from "../native/shell-events";
 
 let fullscreen = false;
+let primaryFullscreen = false;
 let locked = false;
 let screenOff = false;
 let covered = false;
+let primaryCovered = false;
 let away = false;
 const coverListeners = new Set<() => void>();
+const primaryCoverListeners = new Set<() => void>();
 
 function update() {
   const nextAway = locked || screenOff;
   const nextCovered = fullscreen || nextAway;
-  if (nextAway === away && nextCovered === covered) return;
+  const nextPrimaryCovered = primaryFullscreen || nextAway;
+  const allChanged = nextAway !== away || nextCovered !== covered;
+  const primaryChanged = nextPrimaryCovered !== primaryCovered;
+  if (!allChanged && !primaryChanged) return;
   away = nextAway;
   covered = nextCovered;
-  for (const fn of coverListeners) fn();
+  primaryCovered = nextPrimaryCovered;
+  if (allChanged) for (const fn of coverListeners) fn();
+  if (primaryChanged) for (const fn of primaryCoverListeners) fn();
 }
 
 /**
@@ -22,6 +30,12 @@ function update() {
  */
 export function setDockCovered(on: boolean) {
   fullscreen = on;
+  update();
+}
+
+/** Primary dock fullscreen state (used for primary-only work such as app-color and pearl). */
+export function setPrimaryDockCovered(on: boolean) {
+  primaryFullscreen = on;
   update();
 }
 
@@ -39,6 +53,11 @@ export function dockCovered() {
   return covered;
 }
 
+/** True while the primary dock is covered by a full-screen app, or the session is locked / display off. */
+export function primaryDockCovered() {
+  return primaryCovered;
+}
+
 /** True while the session is locked or the display is off: even `whileCovered` work rests. */
 export function dockAway() {
   return away;
@@ -48,6 +67,12 @@ export function dockAway() {
 export function onDockCoveredChange(fn: () => void): () => void {
   coverListeners.add(fn);
   return () => coverListeners.delete(fn);
+}
+
+/** Called when the primary dock is covered/uncovered or session away state changes. */
+export function onPrimaryDockCoveredChange(fn: () => void): () => void {
+  primaryCoverListeners.add(fn);
+  return () => primaryCoverListeners.delete(fn);
 }
 
 /**

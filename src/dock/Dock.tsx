@@ -1,5 +1,6 @@
 import { Image, Pressable, Row, Text, View, Window, store, type Child } from "@tarve/core";
 import { config, followsAppColor, glassBar, lightBar, pearlBar, reservesSpace, type WidgetInstance } from "../config";
+import { setCurrentBar, type BarRole } from "./bar-context";
 import { refreshGlass } from "../glass/glass-window";
 import { PearlLayer } from "../glass/pearl";
 import { GLASS_BAR, glassOverApps, glassRims, pearlOverApps, glassUi } from "../glass/state";
@@ -11,13 +12,14 @@ import { POPUP_FONT, barTheme } from "../menu/popup";
 import { hidePeek, peekWidget } from "../menu/widget-peek";
 import { dockAlign, dockEdge, dockVertical } from "../services/taskbar-prefs";
 import { appColor } from "../services/app-color";
-import { DOCK_GROUP, acrossShift, alongShift, dockUi, dropSide, removeWidget, widgetDrag, widgetDragProps, sideDropProps } from "./state";
+import { DOCK_GROUP, WIDGET_DRAG, acrossShift, alongShift, dockUi, dropSide, removeWidget, widgetDrag, widgetDragProps, sideDropProps, widgetsOf } from "./state";
 import { dockHovered } from "./auto-hide";
 import { openWidgetMenu, openWidgetSettings } from "./widget-menu";
 import { FluentGlyph } from "../menu/dock-menu";
 import { toggleDesktop } from "../native/desktop";
-import { currentExtra, dockCount, dockMetrics, dockRoom, fixedGroupSlots, inDockGroup, magnifying, magnifyRowProps, maxExtra, noteSlotWidth, spreading } from "../widgets/magnify";
+import { currentExtra, dockCount, dockMetrics, fixedGroupSlots, inDockGroup, magnifying, magnifyRowProps, maxExtra, noteSlotWidth, roomOf, spreading } from "../widgets/magnify";
 import { PointerLight, pointerLightProps } from "../widgets/lights";
+import { setRenderScale, systemScale } from "../native/shell-icon";
 import { t } from "../i18n";
 import { readTransparency } from "../native/actions-native";
 import { onWatchChange } from "../native/shell-events";
@@ -156,8 +158,8 @@ function EditBadge(props: { label: string; background: string; hoverBackground: 
   );
 }
 
-function WidgetSlot(props: { instance: WidgetInstance; editing: boolean }) {
-  const { instance } = props;
+function WidgetSlot(props: { instance: WidgetInstance; editing: boolean; barId: string; role: BarRole; barWidgets: readonly WidgetInstance[] }) {
+  const { instance, barId, role, barWidgets } = props;
   const widget = mountWidget(instance);
   if (!widget) {
     return (
@@ -171,15 +173,16 @@ function WidgetSlot(props: { instance: WidgetInstance; editing: boolean }) {
   // with buttons of their own take the press, so while the widgets window is open (edit mode) a
   // cover over each widget makes the whole of it draggable. Not over Start and the app buttons:
   // they stay the taskbar's, so switching to another app still works with the window open.
-  const side = dropSide(instance.id);
-  const drag = widgetDragProps(instance.id);
-  const covered = props.editing && !inDockGroup(instance.id);
+  const side = dropSide(instance.id, role);
+  const drag = widgetDragProps(instance.id, WIDGET_DRAG, role);
+  const inGroup = inDockGroup(instance.id, barWidgets);
+  const covered = props.editing && !inGroup;
   // On a side edge a minimal widget shows in full beside the dock while the pointer rests on it.
   // Not where the widget opens its own flyout on hover (now playing).
   const peeks =
-    dockVertical() && !props.editing && !inDockGroup(instance.id) && widget.definition.sideForm !== "full" && instance.config.hoverFlyout !== true;
+    dockVertical() && !props.editing && !inGroup && widget.definition.sideForm !== "full" && instance.config.hoverFlyout !== true;
   const peekProps = peeks
-    ? { onPointerMove: () => peekWidget(instance.id, true), onPointerLeave: () => peekWidget(instance.id, false) }
+    ? { onPointerMove: () => peekWidget(instance.id, true, role, barId), onPointerLeave: () => peekWidget(instance.id, false, role, barId) }
     : {};
   return (
     <Pressable
@@ -187,10 +190,10 @@ function WidgetSlot(props: { instance: WidgetInstance; editing: boolean }) {
       {...peekProps}
       onContextMenu={() => {
         hidePeek();
-        openWidgetMenu(widget);
+        openWidgetMenu(widget, role, barId);
       }}
       // Not the group's: its icons grow at every frame of the macOS effect, and only the others' room is asked for.
-      onSize={inDockGroup(instance.id) ? undefined : ({ borderBox }) => noteSlotWidth(instance.id, dockVertical() ? borderBox.height : borderBox.width)}
+      onSize={inGroup ? undefined : ({ borderBox }) => noteSlotWidth(instance.id, dockVertical() ? borderBox.height : borderBox.width, barId)}
       style={{
         position: "relative",
         shrink: 0,
@@ -198,7 +201,7 @@ function WidgetSlot(props: { instance: WidgetInstance; editing: boolean }) {
         zIndex: lightBar() && instance.type !== "apps" ? 1 : undefined,
         // The widget's own buttons show the hand; the rest of it is only draggable.
         cursor: "default",
-        opacity: widgetDrag.source === instance.id ? 0.4 : 1,
+        opacity: widgetDrag.source === instance.id && widgetDrag.role === role ? 0.4 : 1,
         transition: { opacity: { duration: 120, easing: "easeOut" } },
       }}
     >
@@ -206,7 +209,7 @@ function WidgetSlot(props: { instance: WidgetInstance; editing: boolean }) {
       {covered ? (
         <Pressable
           {...drag}
-          onContextMenu={() => openWidgetMenu(widget)}
+          onContextMenu={() => openWidgetMenu(widget, role)}
           style={{
             position: "absolute",
             top: 0,
@@ -229,8 +232,8 @@ function WidgetSlot(props: { instance: WidgetInstance; editing: boolean }) {
       ) : null}
       {props.editing ? (
         <EditBadges
-          onRemove={() => removeWidget(instance.id)}
-          onSettings={widget.definition.settings?.length ? () => openWidgetSettings(instance.id) : undefined}
+          onRemove={() => removeWidget(instance.id, role)}
+          onSettings={widget.definition.settings?.length ? () => openWidgetSettings(instance.id, role) : undefined}
         />
       ) : null}
     </Pressable>
@@ -238,36 +241,83 @@ function WidgetSlot(props: { instance: WidgetInstance; editing: boolean }) {
 }
 
 /**
- * The dock's size for its window. With the macOS effect a free-floating dock's window keeps the
+ * Each bar's measured size for its window. With the macOS effect a free-floating dock's window keeps the
  * room the magnified icons can take, all the time: resizing the window on every frame of the
  * animation (async, a frame behind the content) made the dock jump and clip. The content is
  * centred in that room, so it grows on both sides like the Dock.
  */
-const measured = { width: 0, height: 0 };
-let reserving = false;
-let report: ((width: number, height: number) => void) | null = null;
-
-/** The group's slots, for a bar of glass (see `still`). */
-const groupSlots = store({ count: 0 });
-
-function reportSize() {
-  // Counted here, not at render: the apps widget reports its icon count when it renders.
-  const count = dockCount();
-  if (groupSlots.count !== count) groupSlots.count = count;
-  if (!report || !measured.width) return;
-  const m = dockMetrics();
-  const reserve = reserving ? maxExtra(count, m) : 0;
-  // Along the dock: its width in a row, its height down a side-edge column.
-  if (dockVertical()) {
-    const base = measured.height - (reserving ? currentExtra("dock", count, m.slot) : 0);
-    report(measured.width, base + reserve);
-    return;
-  }
-  const base = measured.width - (reserving ? currentExtra("dock", count, m.slot) : 0);
-  report(base + reserve, measured.height);
+interface BarSizeState {
+  measured: { width: number; height: number };
+  reserving: boolean;
+  report: ((width: number, height: number) => void) | null;
 }
 
-export function DockView(props: { onSize: (width: number, height: number) => void; onContextMenu: () => void }) {
+const barStates = new Map<string, BarSizeState>();
+function barStateOf(barId: string): BarSizeState {
+  let state = barStates.get(barId);
+  if (!state) {
+    state = { measured: { width: 0, height: 0 }, reserving: false, report: null };
+    barStates.set(barId, state);
+  }
+  return state;
+}
+
+/** The group's slots per bar, for a bar of glass (see `still`). */
+const groupSlots = store<Record<string, number>>({});
+
+/** Releases per-bar sizing state when a secondary bar is disposed. */
+export function disposeBarState(barId: string) {
+  if (barId === "primary") return;
+  barStates.delete(barId);
+  delete groupSlots[barId];
+}
+
+function reportSize(barId: string, magnifyRowId: string, barWidgets: readonly WidgetInstance[], barScale: number) {
+  const isSecondary = barId !== "primary";
+  if (isSecondary) setRenderScale(barScale);
+  try {
+    const st = barStateOf(barId);
+    // Counted here, not at render: the apps widget reports its icon count when it renders.
+    const count = dockCount(barWidgets, barId);
+    if (groupSlots[barId] !== count) groupSlots[barId] = count;
+    if (!st.report || !st.measured.width) return;
+    const m = dockMetrics();
+    const reserve = st.reserving ? maxExtra(count, m) : 0;
+    // Along the dock: its width in a row, its height down a side-edge column.
+    if (dockVertical()) {
+      const base = st.measured.height - (st.reserving ? currentExtra(magnifyRowId, count, m.slot) : 0);
+      st.report(st.measured.width, base + reserve);
+      return;
+    }
+    const base = st.measured.width - (st.reserving ? currentExtra(magnifyRowId, count, m.slot) : 0);
+    st.report(base + reserve, st.measured.height);
+  } finally {
+    if (isSecondary) setRenderScale(0);
+  }
+}
+
+export function DockView(props: {
+  barId?: string;
+  role?: BarRole;
+  title?: string;
+  monitorOrigin?: { x: number; y: number };
+  monitorScale?: number;
+  onSize: (width: number, height: number) => void;
+  onContextMenu: () => void;
+}) {
+  const barId = props.barId ?? "primary";
+  const role: BarRole = props.role ?? "main";
+  const isPrimary = barId === "primary";
+  const title = props.title ?? DOCK_TITLE;
+  const origin = props.monitorOrigin ?? { x: 0, y: 0 };
+  setRenderScale(isPrimary ? 0 : (props.monitorScale ?? 0));
+  if (!isPrimary) queueMicrotask(() => setRenderScale(0));
+  const barScale = props.monitorScale ?? systemScale();
+  const barWidgets = widgetsOf(role);
+  const magnifyRowId = isPrimary ? "dock" : barId;
+  const st = barStateOf(barId);
+  const room = roomOf(barId);
+  setCurrentBar({ barId, role, widgets: barWidgets, monitorKey: `${origin.x},${origin.y}`, scale: barScale });
   // The dock draws its widgets in their dock form (see widgets/form.ts).
   setFullForm(false);
   const editing = dockUi.editing;
@@ -281,22 +331,22 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
   // (stripFollowsApp), so the app seems to continue under the dock.
   const docked = reservesSpace();
   const inStrip = docked && !full;
-  const strip = inStrip && config.stripFollowsApp;
+  const strip = isPrimary && inStrip && config.stripFollowsApp;
   // The full bar itself takes the app's colour (followsAppColor); its tiles stay dark.
-  const tintedBar = full && docked && followsAppColor();
+  const tintedBar = isPrimary && full && docked && followsAppColor();
   const glass = glassBar();
   const stripMargin = config.bottomMargin;
-  // Read during render, so a new colour renders the dock again.
+  // Read during render, so a new colour renders the dock again (primary tinted/strip only).
   const seen = strip || tintedBar ? appColor.color : null;
   // Glass is a picture made for the colour around it: that one changes when its picture is there.
-  const stripColor = glass ? glassUi.strip : seen;
+  const stripColor = strip || tintedBar ? (glass ? glassUi.strip : seen) : null;
   // The full bar painted in a light app's colour is written on in ink; glass keeps such a colour dark.
   const theme = barTheme(tintedBar && !glass && !!stripColor && takesInk(stripColor));
   // Not over the app-coloured strip: the blur shows the windows behind the dock, not the strip.
   const acrylic = config.acrylic && transparency.on && (!strip || (glass && !stripColor));
   if (strip || tintedBar) queueMicrotask(() => followColor(stripColor, tintedBar && !glass));
   // The wipe's colour goes a render later: with the picture made for it gone, it would cover the glass for a frame.
-  const painted = glass && !stripColor ? null : sweep.base;
+  const painted = strip || tintedBar ? (glass && !stripColor ? null : sweep.base) : null;
   const stripHeight = stripMargin * 2 + barOverlapPx() + ui.dock.height + 4;
   const toEdge = (px: number) =>
     ({ bottom: `translateY(${px}px)`, top: `translateY(${-px}px)`, left: `translateX(${-px}px)`, right: `translateX(${px}px)` })[edge];
@@ -310,11 +360,11 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
     const m = mountWidget(w);
     return !m?.definition.hidden?.({ state: m.state, ctx: m.ctx });
   };
-  const widgets = config.widgets.filter(shown);
+  const widgets = barWidgets.filter(shown);
   // Start and Apps form one group, placed like the Windows taskbar's icons: centred or on the
   // left, following Windows' own taskbar alignment. Other widgets keep their side of the group.
-  const slot = (instance: WidgetInstance) => <WidgetSlot key={instance.id} instance={instance} editing={editing} />;
-  const inGroup = (w: WidgetInstance) => inDockGroup(w.id);
+  const slot = (instance: WidgetInstance) => <WidgetSlot key={instance.id} instance={instance} editing={editing} barId={barId} role={role} barWidgets={barWidgets} />;
+  const inGroup = (w: WidgetInstance) => inDockGroup(w.id, barWidgets);
   const firstGroup = widgets.findIndex(inGroup);
   const group = widgets.filter(inGroup);
   const before = widgets.filter((w, i) => !inGroup(w) && (firstGroup < 0 || i < firstGroup));
@@ -352,10 +402,10 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
   // widget on a side there was nothing there to drop it on. A blue bar at the group's edge marks it.
   const side = (list: WidgetInstance[], justify: "start" | "end") => {
     const where = justify === "start" ? "before" : "after";
-    const marked = !!widgetDrag.source && widgetDrag.over === `side:${where}`;
+    const marked = !!widgetDrag.source && widgetDrag.role === role && widgetDrag.over === `side:${where}`;
     const edgeKey = vertical ? (where === "before" ? "bottom" : "top") : where === "before" ? "right" : "left";
     return (
-      <View key={`side-${where}`} {...sideDropProps(where)} style={{ position: "relative", direction: dir, flex: 1, basis: 0, alignSelf: "stretch", gap: ui.dock.gap, align: "center", justify }}>
+      <View key={`side-${where}`} {...sideDropProps(where, role)} style={{ position: "relative", direction: dir, flex: 1, basis: 0, alignSelf: "stretch", gap: ui.dock.gap, align: "center", justify }}>
         {run(list)}
         {marked ? (
           <View
@@ -377,26 +427,26 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
   // sides, a left-aligned one to the right only.
   const magnify =
     magnifying() && !editing
-      ? magnifyRowProps("dock", () => ({ count: dockCount(), slot: ui.app.slot, inset: 0, anchor: left && !glass ? 0 : 0.5 }), reportSize)
+      ? magnifyRowProps(magnifyRowId, () => ({ count: dockCount(barWidgets, barId), slot: ui.app.slot, inset: 0, anchor: left && !glass ? 0 : 0.5 }), () => reportSize(barId, magnifyRowId, barWidgets, barScale))
       : {};
   // Glass keeps its size and its picture while the icons grow: their group always has the room they can take.
   const still = glass && spreading();
-  const stillRoom = still ? maxExtra(groupSlots.count, dockMetrics()) : 0;
+  const stillRoom = still ? maxExtra(groupSlots[barId] ?? 0, dockMetrics()) : 0;
   // Only a window that hugs the dock needs the room; the strip and the full bar already span the screen.
   // Read at render (effect, intensity, bar height), so changing them sizes the window again.
-  reserving = spreading() && !editing && !docked && !full && !still;
-  if (reserving) maxExtra(1, dockMetrics());
+  st.reserving = spreading() && !editing && !docked && !full && !still;
+  if (st.reserving) maxExtra(1, dockMetrics());
   // Room past the widgets' edge facing away from the screen edge, for the edit controls.
   // The full bar's window is exactly the bar's thickness (DockWindow.layout): no room past it, as when docked.
   const windowRoom = editing && !docked && !full ? ({ bottom: 9, top: 0, left: full ? 0 : 2, right: full ? 0 : 9 })[edge] : 0;
   const barRoom = vertical ? COMPACT_PAD : ui.dock.padding;
   badgeOut = Math.max(0, Math.min(14, barRoom + (inStrip ? stripMargin : windowRoom) - 1));
-  report = props.onSize;
-  queueMicrotask(reportSize);
+  st.report = props.onSize;
+  queueMicrotask(() => reportSize(barId, magnifyRowId, barWidgets, barScale));
   // Room left for the group's app icons; the rest go behind the apps widget's "•••" button.
-  if (dockRoom.screen && group.length) {
+  if (room.screen && group.length) {
     const others = widgets.filter((w) => !inGroup(w));
-    const used = others.reduce((sum, w) => sum + (dockRoom.widths[w.id] ?? 0) + ui.dock.gap, 0);
+    const used = others.reduce((sum, w) => sum + (room.widths[w.id] ?? 0) + ui.dock.gap, 0);
     const m = dockMetrics();
     const chrome =
       (full ? 2 * BAR_END : ui.dock.padding * 2) +
@@ -404,9 +454,9 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
       (full ? 0 : 2 * (Number(config.bottomMargin) || 0)) +
       (editing ? 11 : 0) +
       (full ? 0 : (before.length ? 1 + ui.dock.gap : 0) + (after.length ? 1 + ui.dock.gap : 0)) +
-      (reserving || still ? maxExtra(7, m) : 0);
-    const slots = Math.max(1, Math.floor((dockRoom.screen - chrome - used) / m.slot) - fixedGroupSlots());
-    if (slots !== dockRoom.appSlots) queueMicrotask(() => (dockRoom.appSlots = slots));
+      (st.reserving || still ? maxExtra(7, m) : 0);
+    const slots = Math.max(1, Math.floor((room.screen - chrome - used) / m.slot) - fixedGroupSlots(barWidgets, barId));
+    if (slots !== room.appSlots) queueMicrotask(() => (room.appSlots = slots));
   }
   const icons = group.length ? (
     <View key="group" id={DOCK_GROUP} {...magnify} style={{ direction: dir, align: "center", gap: 0, shrink: 0, ...alongShift() }}>
@@ -415,7 +465,7 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
   ) : null;
   const groupRow =
     icons && still ? (
-      <View key="still" style={{ direction: dir, align: "center", justify: "center", shrink: 0, [vertical ? "height" : "width"]: groupSlots.count * ui.app.slot + stillRoom }}>
+      <View key="still" style={{ direction: dir, align: "center", justify: "center", shrink: 0, [vertical ? "height" : "width"]: (groupSlots[barId] ?? 0) * ui.app.slot + stillRoom }}>
         {icons}
       </View>
     ) : (
@@ -428,7 +478,7 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
       <View key={key} style={{ width: vertical ? ui.tile.height * 0.5 : 1, height: vertical ? 1 : ui.tile.height * 0.5, shrink: 0, background: !glass ? undefined : `linear-gradient(${vertical ? 90 : 180}deg, ${veil(0)}, ${veil(0.25)}, ${veil(0)})` }} />
     ) : null;
   // The bar may have changed with this render.
-  queueMicrotask(() => refreshGlass());
+  if (isPrimary) queueMicrotask(() => refreshGlass());
   const showDesktop = config.showDesktop && !editing;
   const desktopButton = (place: Record<string, unknown>) => (
     <Pressable
@@ -456,7 +506,7 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
       : [side(before, "start"), groupRow, side(after, "end")];
   return (
     <Window
-      title={DOCK_TITLE}
+      title={title}
       width={1600}
       height={90}
       frameless
@@ -472,6 +522,7 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
       backdrop="transparent"
       position={edge}
       theme={theme}
+      onCloseRequest={!isPrimary ? (e) => e.preventDefault() : undefined}
     >
       {/* The whole window answers a right-click with the bar menu: the strip around a floating
           dock and any empty space, not only the dock itself. */}
@@ -512,7 +563,7 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
             : {
                 flex: 1,
                 align: "start",
-                justify: reserving && !left ? "center" : "start",
+                justify: st.reserving && !left ? "center" : "start",
                 direction: dir,
                 cursor: "default",
                 // The window reaches over the app above (stripOverlap) to hide its frame line; the bar stays below.
@@ -530,9 +581,9 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
         {/* A free dock's window hugs this box; the edit-mode room for the remove badges is its padding. */}
         <View
           onSize={({ borderBox }) => {
-            measured.width = borderBox.width;
-            measured.height = borderBox.height;
-            reportSize();
+            st.measured.width = borderBox.width;
+            st.measured.height = borderBox.height;
+            reportSize(barId, magnifyRowId, barWidgets, barScale);
           }}
           style={{
             ...(full ? { flex: 1, ...(vertical ? { width: "100%" } : {}) } : { shrink: 0 }),
@@ -545,11 +596,11 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
           }}
         >
           <Pressable
-            id={GLASS_BAR}
+            id={isPrimary ? GLASS_BAR : undefined}
             // A widget that grows resizes the bar without the dock rendering.
-            onSize={() => refreshGlass()}
+            onSize={isPrimary ? () => refreshGlass() : undefined}
             onContextMenu={props.onContextMenu}
-            {...pointerLightProps()}
+            {...pointerLightProps(barId, isPrimary)}
             style={{
               position: "relative",
               cursor: "default",
@@ -564,7 +615,7 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
               padding: 0,
               radius: full ? 0 : ui.dock.radius,
               // Glass: its own window behind this one draws the bar, or the picture below does.
-              ...((tintedBar && painted) || (glass && (glassUi.refracting || glassUi.strip))
+              ...((tintedBar && painted) || (isPrimary && glass && (glassUi.refracting || glassUi.strip))
                 ? { background: "rgba(0,0,0,0)" }
                 : glass
                   ? { background: pearlBar() ? pearlOverApps(acrylic) : glassOverApps(config.opacity), ...(acrylic ? { windowBackdrop: "blur" as const } : {}) }
@@ -575,7 +626,7 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
               shrink: 0,
             }}
           >
-            {glass && glassUi.rims && glassRims.image ? (
+            {isPrimary && glass && glassUi.rims && glassRims.image ? (
               <Image
                 src={glassRims.image}
                 width={glassUi.rims.width}
@@ -584,8 +635,8 @@ export function DockView(props: { onSize: (width: number, height: number) => voi
                 style={{ position: "absolute", left: glassUi.rims.x, top: glassUi.rims.y, radius: 0, pointerEvents: "none" }}
               />
             ) : null}
-            {glassUi.rims ? <PearlLayer /> : null}
-            <PointerLight />
+            {isPrimary && glassUi.rims ? <PearlLayer /> : null}
+            <PointerLight barId={barId} />
             <View style={{
               // The full bar stays on its edge: what it holds moves alone.
               ...(full ? { flex: 1, basis: 0, ...acrossShift() } : { shrink: 0 }),

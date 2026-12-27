@@ -13,6 +13,7 @@ import { dockVertical, taskbarPrefs } from "../../services/taskbar-prefs";
 import { WindowsLogo, axisBox, iconLook, pressLook, windowsHighlight } from "../ui";
 import { defineWidget } from "../types";
 import { MAGNIFIED, dockIndex, dockMetrics, magnifyBitmap, magnifying, magnifyStyles, spreading, waving } from "../magnify";
+import { currentBar } from "../../dock/bar-context";
 import { run as runProcess } from "../../runtime/proc";
 import { followForeground } from "../../native/shell-events";
 
@@ -270,8 +271,11 @@ export default defineWidget({
     return {};
   },
   View({ ctx }) {
+    const bar = currentBar();
+    const magnifyRowId = bar.barId === "primary" ? "dock" : bar.barId;
+    const index = dockIndex(ctx.instanceId, 0, bar.widgets, bar.barId);
     // Same slot and icon size as the app icons, so it lines up with them.
-    const magnify = magnifyStyles("dock", dockIndex(ctx.instanceId, 0), dockMetrics());
+    const magnify = magnifyStyles(magnifyRowId, index, dockMetrics());
     const c = ctx.config;
     const tile = c.look !== "windows";
     // Share of the icon box the logo fills; on the card it keeps a margin to the card's edge.
@@ -317,7 +321,7 @@ export default defineWidget({
     );
     const part = `${(px / ui.app.icon) * 100}%` as const;
     const [from, to] = c.logoColor === "gradient" ? WIN11_GRADIENT : [color, color];
-    const bitmap = magnifyBitmap("dock", dockIndex(ctx.instanceId, 0), dockMetrics());
+    const bitmap = magnifyBitmap(magnifyRowId, index, dockMetrics());
     const glyph = waving() && !image ? (
       <Image src={logoPicture(Math.round(bitmap * systemScale()), px / ui.app.icon, from, to)} width={ui.app.icon} height={ui.app.icon} fit="fill" style={MAGNIFIED} />
     ) : magnifying() ? <View style={{ width: part, height: part }}>{mark}</View> : mark;

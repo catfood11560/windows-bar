@@ -13,6 +13,8 @@ import {
   type ScreenInfo,
   type SvgNode,
 } from "@tarve/core";
+import { resetCurrentBar } from "../dock/bar-context";
+import { setRenderScale } from "../native/shell-icon";
 import { DockWindow } from "../native/dock-window";
 import { POPUP_RENDERER, surfaceChanged } from "../dock/surfaces";
 import { raiseDragGhost } from "./drag-ghost";
@@ -304,6 +306,8 @@ function GridPanel(props: { items: DockMenuItem[]; iconSize?: number }) {
 }
 
 function MenuView() {
+  setRenderScale(0);
+  resetCurrentBar();
   const spec = menu.spec;
   return (
     <Window
@@ -446,7 +450,7 @@ export async function initDockMenu(app: AppHandle) {
   // it leaves it open: that click's toggleDockMenu puts it away, as the taskbar's flyouts do.
   handle.onFocusChange((focused, change) => {
     if (focused || pending || hold) return;
-    if (change.to === "main" && menuAnchor && DockWindow.pressedOn(menuAnchor, change.pointerTarget)) return;
+    if (DockWindow.isDockWindowId(change.to) && (!menuWindowId || change.to === menuWindowId) && menuAnchor && DockWindow.pressedOn(menuAnchor, change.pointerTarget, change.to)) return;
     closeDockMenu();
   });
 }
@@ -538,6 +542,7 @@ export function showDockMenu(spec: DockMenuSpec, options: { activate?: boolean }
   if (!h) return;
   stopHold();
   menuAnchor = null;
+  menuWindowId = null;
   const ticket = ++opening;
   pending = true;
   leaveGridCell();
@@ -599,17 +604,20 @@ export function menuOpen() {
   return !!menu.spec;
 }
 
-/** The dock node (id) whose press opened the menu that is open, for the light dismiss. */
+/** The dock node (id) and window id whose press opened the menu that is open, for the light dismiss. */
 let menuAnchor: string | null = null;
+let menuWindowId: string | null = null;
 
 /**
  * Opens menu `spec.id` from dock button `anchor` (its node id), or closes it when it is open: a
  * second press of that button puts it away, as the taskbar's flyouts do.
  */
 export function toggleDockMenu(spec: DockMenuSpec & { id: string }, anchor: string, options: { activate?: boolean } = {}) {
-  if (menu.spec?.id === spec.id) return closeDockMenu();
+  const currentWinId = DockWindow.forPoint()?.windowId ?? null;
+  if (menu.spec?.id === spec.id && (!menuWindowId || menuWindowId === currentWinId)) return closeDockMenu();
   showDockMenu(spec, options);
   menuAnchor = anchor;
+  menuWindowId = currentWinId;
 }
 
 export function closeDockMenu() {
@@ -617,6 +625,7 @@ export function closeDockMenu() {
   opening++;
   pending = false;
   menuAnchor = null;
+  menuWindowId = null;
   if (!menu.spec) return;
   leaveGridCell();
   menu.spec = null;

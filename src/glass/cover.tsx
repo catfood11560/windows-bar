@@ -81,7 +81,7 @@ async function coverBar() {
   const rect = edgeOf(dock);
   const seen = await screenPicture(rect);
   if (!seen) return;
-  before = DockWindow.nodeScreenRect(DOCK_GROUP);
+  before = DockWindow.nodeScreenRect(DOCK_GROUP, "primary");
   const scale = DockWindow.scale();
   picture = { rgba: new Uint8Array(seen.data.buffer), width: seen.width, height: seen.height, premultiplied: true, cacheKey: `bar-cover:${turn}` };
   Object.assign(cover, { n: turn, width: seen.width / scale, height: seen.height / scale, x: 0, y: 0 });
@@ -108,7 +108,7 @@ function away() {
 
 /** Fades the cover away while both bars move from the old place of the icons to the new one. */
 async function uncover(mine: number) {
-  const to = DockWindow.nodeScreenRect(DOCK_GROUP);
+  const to = DockWindow.nodeScreenRect(DOCK_GROUP, "primary");
   const moves = !!before && !!to && !viewport().reducedMotion;
   const scale = DockWindow.scale();
   const x = moves ? (to.x - before!.x) / scale : 0;

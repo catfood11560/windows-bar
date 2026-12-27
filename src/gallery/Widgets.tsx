@@ -1,6 +1,6 @@
 import { Column, Input, Pressable, Row, Text, View, store } from "@tarve/core";
 import { config, type WidgetInstance } from "../config";
-import { addWidget, dropSide, moveWidget, removeWidget, widgetDrag, widgetDragProps } from "../dock/state";
+import { addWidget, barTarget, dropSide, moveWidget, removeWidget, widgetDrag, widgetDragProps, widgetsOf, type BarTarget } from "../dock/state";
 import { t } from "../i18n";
 import { FluentGlyph } from "../menu/dock-menu";
 import { taskbarPrefs } from "../services/taskbar-prefs";
@@ -16,21 +16,57 @@ type AnySetting = WidgetSetting<Record<string, unknown>>;
 
 const GLYPHS: Record<WidgetCategory, number> = { clock: 0xe823, apps: 0xe71d, system: 0xe950, media: 0xe8d6, finance: 0xe9d2, productivity: 0xe73e };
 
+function BarTargetSwitch() {
+  const options: { value: BarTarget; label: string }[] = [
+    { value: "main", label: `${t("gallery.mainMonitor")} (${config.widgets.length})` },
+    { value: "secondary", label: `${t("gallery.secondaryMonitors")} (${config.secondaryWidgets.length})` },
+  ];
+  return (
+    <Row style={{ gap: 4, margin: { bottom: 4 } }}>
+      {options.map((opt) => {
+        const on = barTarget.value === opt.value;
+        return (
+          <Pressable
+            key={opt.value}
+            onClick={() => {
+              barTarget.value = opt.value;
+              editWidgetSettings(null);
+            }}
+            style={{
+              height: 32,
+              padding: { left: 12, right: 12 },
+              radius: 9,
+              align: "center",
+              justify: "center",
+              cursor: "pointer",
+              ...(on ? lit : { ...unlit, hover: { background: "rgba(255,255,255,0.05)" } }),
+            }}
+          >
+            <Text size={13} weight={on ? 600 : 400} color={on ? "#fff" : SOFT} style={{ whiteSpace: "nowrap" }}>
+              {opt.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </Row>
+  );
+}
+
 // ---------- on the bar ----------
 
 /** A widget's name, numbered when the bar has several of its type. */
-function nameOf(instance: WidgetInstance) {
+function nameOf(instance: WidgetInstance, role: BarTarget = barTarget.value) {
   const name = getWidget(instance.type)?.name ?? instance.type;
-  const siblings = config.widgets.filter((w) => w.type === instance.type);
+  const siblings = widgetsOf(role).filter((w) => w.type === instance.type);
   return siblings.length > 1 ? `${name} ${siblings.findIndex((w) => w.id === instance.id) + 1}` : name;
 }
 
-function PlacedRow(props: { instance: WidgetInstance; selected: boolean }) {
-  const { instance, selected } = props;
-  const side = dropSide(instance.id);
+function PlacedRow(props: { instance: WidgetInstance; selected: boolean; role: BarTarget }) {
+  const { instance, selected, role } = props;
+  const side = dropSide(instance.id, role);
   return (
     <Pressable
-      {...widgetDragProps(instance.id, "gallery-widget:")}
+      {...widgetDragProps(instance.id, "gallery-widget:", role)}
       onClick={() => editWidgetSettings(instance.id)}
       style={{
         position: "relative",
@@ -41,14 +77,14 @@ function PlacedRow(props: { instance: WidgetInstance; selected: boolean }) {
         padding: { left: 10, right: 10 },
         radius: 9,
         cursor: "pointer",
-        opacity: widgetDrag.source === instance.id ? 0.4 : 1,
+        opacity: widgetDrag.source === instance.id && widgetDrag.role === role ? 0.4 : 1,
         ...(selected ? lit : { ...unlit, hover: { background: "rgba(255,255,255,0.05)" } }),
       }}
     >
       {side ? <View style={{ position: "absolute", left: 6, right: 6, height: 3, radius: 2, background: taskbarPrefs.accent, [side === "left" ? "top" : "bottom"]: -3 }} /> : null}
       <FluentGlyph code={GLYPHS[getWidget(instance.type)?.category ?? "apps"]} size={16} color="rgba(255,255,255,0.85)" />
       <Text size={13} color="#fff" style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", textOverflow: "ellipsis", overflow: "hidden" }}>
-        {nameOf(instance)}
+        {nameOf(instance, role)}
       </Text>
       <FluentGlyph code={0xe76f /* GripperBarHorizontal */} size={14} color={SOFT} />
     </Pressable>
@@ -56,14 +92,15 @@ function PlacedRow(props: { instance: WidgetInstance; selected: boolean }) {
 }
 
 /** The options of one placed widget, drawn from its `settings`. */
-function WidgetPanel(props: { instance: WidgetInstance }) {
-  const { instance } = props;
+function WidgetPanel(props: { instance: WidgetInstance; role: BarTarget }) {
+  const { instance, role } = props;
+  const list = widgetsOf(role);
   const definition = getWidget(instance.type);
   const widget = definition?.settings?.length ? mountWidget(instance) : undefined;
   const settings = widget ? activeSettings(definition!.settings as AnySetting[], widget.ctx.config) : [];
-  const index = config.widgets.findIndex((w) => w.id === instance.id);
+  const index = list.findIndex((w) => w.id === instance.id);
   return (
-    <Card title={nameOf(instance)}>
+    <Card title={nameOf(instance, role)}>
       {settings.map((s) => {
         const value = widget!.ctx.config[s.key];
         const change = (v: unknown) => setSetting(widget!.ctx, s.key, v);
@@ -91,37 +128,41 @@ function WidgetPanel(props: { instance: WidgetInstance }) {
       })}
       <Setting label={t("widgetSettings.order")}>
         <Row style={{ gap: 6 }}>
-          <GlyphButton code={0xe70e} label={t("widgetSettings.moveBefore")} disabled={index <= 0} onClick={() => moveWidget(instance.id, -1)} />
-          <GlyphButton code={0xe70d} label={t("widgetSettings.moveAfter")} disabled={index >= config.widgets.length - 1} onClick={() => moveWidget(instance.id, 1)} />
+          <GlyphButton code={0xe70e} label={t("widgetSettings.moveBefore")} disabled={index <= 0} onClick={() => moveWidget(instance.id, -1, role)} />
+          <GlyphButton code={0xe70d} label={t("widgetSettings.moveAfter")} disabled={index >= list.length - 1} onClick={() => moveWidget(instance.id, 1, role)} />
         </Row>
       </Setting>
       <Setting label={t("widgetSettings.takeOff")}>
-        <Button label={t("widgetSettings.remove")} danger onClick={() => removeWidget(instance.id)} />
+        <Button label={t("widgetSettings.remove")} danger onClick={() => removeWidget(instance.id, role)} />
       </Setting>
     </Card>
   );
 }
 
 export function PlacedPage() {
-  const selected = config.widgets.find((w) => w.id === widgetSettings.editing) ?? config.widgets[0];
-  if (!selected) {
-    return (
-      <Text size={13} color={SOFT} style={{ padding: 48, textAlign: "center" }}>
-        {t("gallery.barIsEmpty")}
-      </Text>
-    );
-  }
+  const role = barTarget.value;
+  const list = widgetsOf(role);
+  const selected = list.find((w) => w.id === widgetSettings.editing) ?? list[0];
   return (
-    <Row style={{ gap: 16, align: "start" }}>
-      <Column style={{ ...CARD, width: 290, shrink: 0, padding: 6 }}>
-        {config.widgets.map((instance) => (
-          <PlacedRow key={instance.id} instance={instance} selected={instance.id === selected.id} />
-        ))}
-      </Column>
-      <View key={selected.id} style={{ flex: 1, minWidth: 0 }}>
-        <WidgetPanel instance={selected} />
-      </View>
-    </Row>
+    <Column style={{ gap: 14 }}>
+      <BarTargetSwitch />
+      {!selected ? (
+        <Text size={13} color={SOFT} style={{ padding: 48, textAlign: "center" }}>
+          {t("gallery.barIsEmpty")}
+        </Text>
+      ) : (
+        <Row style={{ gap: 16, align: "start" }}>
+          <Column style={{ ...CARD, width: 290, shrink: 0, padding: 6 }}>
+            {list.map((instance) => (
+              <PlacedRow key={instance.id} instance={instance} selected={instance.id === selected.id} role={role} />
+            ))}
+          </Column>
+          <View key={`${role}:${selected.id}`} style={{ flex: 1, minWidth: 0 }}>
+            <WidgetPanel instance={selected} role={role} />
+          </View>
+        </Row>
+      )}
+    </Column>
   );
 }
 
@@ -165,13 +206,14 @@ function Preview(props: { definition: WidgetDefinition }) {
 
 /** On the bar, and the one whose options "Na barra" shows. */
 function add(type: string) {
-  addWidget(type);
-  editWidgetSettings(config.widgets.at(-1)?.id ?? null);
+  const role = barTarget.value;
+  addWidget(type, role);
+  editWidgetSettings(widgetsOf(role).at(-1)?.id ?? null);
 }
 
 function WidgetCard(props: { definition: WidgetDefinition }) {
   const { definition } = props;
-  const placed = config.widgets.filter((w) => w.type === definition.type).length;
+  const placed = widgetsOf(barTarget.value).filter((w) => w.type === definition.type).length;
   return (
     // width 0: the scrolled page would be as wide as the longest description asks for.
     <Column style={{ ...CARD, width: 0, grow: 1, padding: { left: 8, right: 8, top: 8, bottom: 10 }, gap: 10 }}>
@@ -232,6 +274,7 @@ export function AddPage() {
   for (let i = 0; i < list.length; i += COLUMNS) rows.push(Array.from({ length: COLUMNS }, (_, k) => list[i + k] ?? null));
   return (
     <Column style={{ gap: 14 }}>
+      <BarTargetSwitch />
       <Row style={{ gap: 4, margin: { bottom: 2 } }}>
         {(["all", ...categories] as const).map((c) => {
           const on = shelf.category === c;

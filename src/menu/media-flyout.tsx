@@ -1,4 +1,6 @@
 import { Image, Pressable, Row, Slider, Text, View, Window, store, type AppHandle, type Child, type ScreenInfo } from "@tarve/core";
+import { currentBar, resetCurrentBar } from "../dock/bar-context";
+import { setRenderScale } from "../native/shell-icon";
 import { dockUi, widgetDrag } from "../dock/state";
 import { DockWindow } from "../native/dock-window";
 import { POPUP_RENDERER, surfaceChanged } from "../dock/surfaces";
@@ -163,6 +165,8 @@ function Volume() {
 }
 
 function FlyoutView() {
+  setRenderScale(0);
+  resetCurrentBar();
   const active = media.active && !!media.title;
   // Instead of a 500 ms check: this view renders again when what blocks the flyout changes (a menu,
   // the window preview, edit mode, a drag) and when the dock lays out again (the tile may move).
@@ -288,7 +292,7 @@ function place() {
   const width = Math.ceil(size.width * scale);
   const height = Math.ceil(size.height * scale);
   const gap = Math.round(GAP * scale);
-  const center = DockWindow.nodeCenter(flyout.anchor) ?? cursorX;
+  const center = DockWindow.nodeCenter(flyout.anchor, flyoutBarId) ?? cursorX;
   const { x, y } = DockWindow.placePopup(width, height, gap, area, center);
   const key = `${x},${y},${width},${height}`;
   if (key === lastBounds) return;
@@ -316,10 +320,13 @@ function checkPointer() {
   }, 300);
 }
 
-async function open(id: string) {
-  if (!handle || blocked() || hovered !== id) return;
+let flyoutBarId = "primary";
+let hoveredBarId = "";
+
+async function open(id: string, barId: string) {
+  if (!handle || blocked() || hovered !== id || hoveredBarId !== barId) return;
   const { screens, cursor } = await handle.screens();
-  if (hovered !== id || blocked()) return;
+  if (hovered !== id || hoveredBarId !== barId || blocked()) return;
   const screen = screenAt(screens, cursor);
   if (screen) {
     scale = screen.scale || 1;
@@ -327,12 +334,13 @@ async function open(id: string) {
   }
   cursorX = DockWindow.along(cursor, area);
   flyout.anchor = id;
+  flyoutBarId = barId;
   hideTip();
   // Let the content lay out (onSize) before placing, so it never flashes at the old size.
   setTimeout(() => {
-    if (flyout.anchor !== id) return;
+    if (flyout.anchor !== id || flyoutBarId !== barId) return;
     // The pointer left meanwhile: no later leave would close it.
-    if (blocked() || (hovered !== id && !pointerInside())) return hideMediaFlyout();
+    if (blocked() || ((hovered !== id || hoveredBarId !== barId) && !pointerInside())) return hideMediaFlyout();
     releaseStatus ??= statusPoller.acquire();
     shown = true;
     surfaceChanged();
@@ -348,6 +356,7 @@ export function hideMediaFlyout() {
   releaseStatus?.();
   releaseStatus = undefined;
   flyout.anchor = "";
+  flyoutBarId = "primary";
   if (!shown) return;
   shown = false;
   lastBounds = "";
@@ -360,19 +369,23 @@ export function mediaFlyoutOpen() {
 }
 
 /** The pointer entered (or left) a now-playing tile. */
-function hoverMedia(id: string, on: boolean, delay: number) {
+function hoverMedia(id: string, barId: string, on: boolean, delay: number) {
   if (!on) {
-    if (hovered === id) hovered = "";
-    clearTimeout(showTimer);
+    if (hovered === id && hoveredBarId === barId) {
+      hovered = "";
+      hoveredBarId = "";
+      clearTimeout(showTimer);
+    }
     checkPointer();
     return;
   }
   clearTimeout(leaveTimer);
-  if (hovered === id) return;
+  if (hovered === id && hoveredBarId === barId) return;
   hovered = id;
-  if (shown && flyout.anchor === id) return;
+  hoveredBarId = barId;
+  if (shown && flyout.anchor === id && flyoutBarId === barId) return;
   clearTimeout(showTimer);
-  showTimer = setTimeout(() => void open(id), shown ? 0 : delay);
+  showTimer = setTimeout(() => void open(id, barId), shown ? 0 : delay);
 }
 
 export async function initMediaFlyout(app: AppHandle) {
@@ -390,14 +403,15 @@ export async function initMediaFlyout(app: AppHandle) {
  */
 export function MediaHover(props: { id: string; disabled?: boolean; showVolume?: boolean; delay?: number; children: Child }) {
   if (props.disabled) return <>{props.children}</>;
+  const barId = currentBar().barId;
   return (
     <View
       id={props.id}
       onPointerMove={() => {
         if (flyout.showVolume !== (props.showVolume ?? true)) flyout.showVolume = props.showVolume ?? true;
-        hoverMedia(props.id, true, props.delay ?? 450);
+        hoverMedia(props.id, barId, true, props.delay ?? 450);
       }}
-      onPointerLeave={() => hoverMedia(props.id, false, 0)}
+      onPointerLeave={() => hoverMedia(props.id, barId, false, 0)}
       style={{ direction: "row", align: "center", shrink: 0 }}
     >
       {props.children}

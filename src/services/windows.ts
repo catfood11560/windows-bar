@@ -21,11 +21,13 @@ import {
   type HWND,
   type TopWindow, monitorOf } from "../native/win32";
 import { readFileSync, writeFileSync } from "node:fs";
-import { configDir } from "../config";
+import { configDir, onConfigSaved } from "../config";
+import type { BarRole } from "../dock/bar-context";
+import { DockWindow } from "../native/dock-window";
 import { openUri, showInFolder } from "../native/desktop";
 import { explorerButtonRank } from "./explorer-buttons";
 import { onShellEvent } from "../native/shell-events";
-import { buttonsOnOwnDisplayOnly, onTaskbarPrefsChange, taskbarPrefs } from "./taskbar-prefs";
+import { buttonsOnOwnDisplayOnly, multiMonitorActive, onTaskbarPrefsChange, taskbarPrefs } from "./taskbar-prefs";
 import { popupSystemMenu, sysCommand, SC_RESTORE } from "../native/system-menu";
 import { Answers, descriptions, programs } from "./shell-worker";
 
@@ -33,6 +35,15 @@ export interface AppWindow {
   hwnd: HWND;
   title: string;
   minimized: boolean;
+  /** Physical origin key ("x,y") of the monitor this window sits on. */
+  monitor: string;
+}
+
+export interface BarScope {
+  role: BarRole;
+  monitorKey: string | null;
+  barId?: string;
+  instanceId?: string;
 }
 
 export interface RunningApp {
@@ -75,6 +86,8 @@ const firstSeen = new Map<HWND, number>();
 const keyOf = new Map<HWND, string>();
 /** The windows of the last refresh, as listed (title, process). */
 let lastListed = new Map<HWND, TopWindow>();
+/** Last known monitor origin key ("x,y") per top-level HWND, to skip same-monitor move refreshes. */
+const lastWindowMonitor = new Map<number, string>();
 
 /**
  * The order of the windows inside each app, kept across dock restarts (an update, a crash): the
@@ -238,12 +251,27 @@ export function refreshWindows() {
   // there with an empty title. Hidden, cloaked (another desktop) or destroyed windows still go.
   const seen = new Set(all.map((w) => w.hwnd));
   for (const [hwnd, info] of lastListed)
-    if (!seen.has(hwnd) && isWindowVisible(hwnd) && !cloakedOff(hwnd, allDesktops)) all.push({ ...info, minimized: isMinimized(hwnd) });
+    if (!seen.has(hwnd) && isWindowVisible(hwnd) && !cloakedOff(hwnd, allDesktops))
+      all.push({ ...info, minimized: isMinimized(hwnd) });
   lastListed = new Map(all.map((w) => [w.hwnd, w]));
   const listed = new Set(all.map((w) => w.hwnd as unknown as number));
   for (const hwnd of closing) if (!listed.has(hwnd)) closing.delete(hwnd);
   const ownDisplay = buttonsOnOwnDisplayOnly();
-  const windows = all.filter((w) => !closing.has(w.hwnd as unknown as number) && (!ownDisplay || onPrimaryDisplay(w.hwnd)));
+  const multiMonitor = multiMonitorActive();
+  const needPerMonitor = multiMonitor && taskbarPrefs.mmMode !== 0;
+  const needMonitor = needPerMonitor || (!multiMonitor && ownDisplay);
+  if (!needMonitor) lastWindowMonitor.clear();
+  const windowMonitors = new Map<HWND, string>();
+  const getMonitorKey = (hwnd: HWND): string => {
+    let key = windowMonitors.get(hwnd);
+    if (key === undefined) {
+      const { monitor } = monitorOf(hwnd);
+      key = `${monitor.left},${monitor.top}`;
+      windowMonitors.set(hwnd, key);
+    }
+    return key;
+  };
+  const windows = all.filter((w) => !closing.has(w.hwnd as unknown as number) && (multiMonitor || !ownDisplay || getMonitorKey(w.hwnd) === "0,0"));
   const groups = new Map<string, RunningApp>();
   // The app in front is the one owning the last non-dock foreground window; the desktop or a
   // window that is not on the taskbar leaves no app active, as on the Windows taskbar.
@@ -274,7 +302,9 @@ export function refreshWindows() {
     const before = keyOf.get(w.hwnd);
     if (before && before !== key && !moved.has(before)) moved.set(before, key);
     keyOf.set(w.hwnd, key);
-    group.windows.push({ hwnd: w.hwnd, title: w.title, minimized: w.minimized });
+    const monitorKey = needMonitor ? getMonitorKey(w.hwnd) : "";
+    if (needMonitor) lastWindowMonitor.set(Number(w.hwnd), monitorKey);
+    group.windows.push({ hwnd: w.hwnd, title: w.title, minimized: w.minimized, monitor: needPerMonitor ? monitorKey : "" });
     group.recent.push(w.hwnd);
     if (front && w.hwnd === front && !w.minimized) {
       activeKey = key;
@@ -289,6 +319,9 @@ export function refreshWindows() {
     if (at >= 0) appOrder[at] = to;
   }
   const alive = new Set(windows.map((w) => w.hwnd));
+  if (needMonitor) {
+    for (const h of lastWindowMonitor.keys()) if (!alive.has(h as unknown as HWND)) lastWindowMonitor.delete(h);
+  }
   // A window still on screen but briefly off the list (cloaked while it starts or on another
   // desktop, a title that is empty for a moment, its app ID still resolving) keeps its place and
   // its app's: Explorer keeps a button until the window is hidden or destroyed. Without this it
@@ -317,15 +350,18 @@ export function refreshWindows() {
   }
   for (const key of groups.keys()) if (!appOrder.includes(key)) appOrder.push(key);
   const apps = appOrder.filter((key) => groups.has(key)).map((key) => groups.get(key)!);
-  // Only touch the store when something visible changed, so idle polling paints nothing.
+  // Only touch the store when something visible (or active secondary monitor set in Mode 1/2) changed.
+  const activeSecSig = needPerMonitor ? [...DockWindow.activeSecondaryMonitors()].sort().join(";") : "";
   const next =
     apps
-      .map((a) => `${a.key}=${a.name}:${a.windows.map((w) => `${w.hwnd}${w.minimized ? "m" : ""}${w.title}`).join(",")}:${a.recent.join(",")}`)
+      .map((a) => `${a.key}=${a.name}:${a.windows.map((w) => `${w.hwnd}${w.minimized ? "m" : ""}${needPerMonitor ? `@${w.monitor}` : ""}:${w.title}`).join(",")}:${a.recent.join(",")}`)
       .join("|") +
     "#" +
     activeKey +
     "#" +
-    activeHwnd;
+    activeHwnd +
+    "#" +
+    activeSecSig;
   if (next !== signature) {
     signature = next;
     saveOrder(windows);
@@ -362,22 +398,118 @@ async function placeStartApps(started: HWND[]) {
 }
 
 /**
+ * Running apps to display on a bar, following Windows' MMTaskbarMode when multi-monitor mode is active:
+ * 0 = all windows on every bar, 1 = all on main + own monitor on secondary, 2 = own monitor only
+ * (main rescues windows from monitors that have no placed secondary bar).
+ */
+export function appsForBar(role: BarRole, monitorKey: string | null, activeSecondaryMonitors?: ReadonlySet<string>): RunningApp[] {
+  if (!multiMonitorActive() || !monitorKey) return desktop.apps;
+  const mode = taskbarPrefs.mmMode;
+  if (mode === 0) return desktop.apps;
+  if (mode === 1 && role === "main") return desktop.apps;
+  const liveSecondaries = role === "main" ? (activeSecondaryMonitors ?? DockWindow.activeSecondaryMonitors()) : null;
+  const out: RunningApp[] = [];
+  for (const app of desktop.apps) {
+    const wins = app.windows.filter((w) => w.monitor === monitorKey || (!!liveSecondaries && w.monitor !== "" && !liveSecondaries.has(w.monitor)));
+    if (!wins.length) continue;
+    const hwnds = new Set(wins.map((w) => w.hwnd));
+    out.push({ ...app, windows: wins, recent: app.recent.filter((h) => hwnds.has(h)) });
+  }
+  return out;
+}
+
+/** Returns the running app entry scoped to a bar, or undefined when not present on that bar. */
+export function appForBar(key: string, scope?: BarScope): RunningApp | undefined {
+  const list = scope ? appsForBar(scope.role, scope.monitorKey) : desktop.apps;
+  return list.find((a) => a.key === key);
+}
+
+/** Filters an app's windows to the specified target HWNDs (when provided). */
+export function filterTargetWindows(app: RunningApp | undefined, targetHwnds?: readonly HWND[]): AppWindow[] {
+  if (!app) return [];
+  if (!targetHwnds) return app.windows;
+  const allowed = new Set(targetHwnds.map((h) => Number(h)));
+  return app.windows.filter((w) => allowed.has(Number(w.hwnd)));
+}
+
+function resolveTargetWindows(key: string, targetHwnds?: readonly HWND[]): AppWindow[] {
+  refreshWindows();
+  const app = desktop.apps.find((a) => a.key === key);
+  return filterTargetWindows(app, targetHwnds).filter((w) => isWindowVisible(w.hwnd) || isMinimized(w.hwnd));
+}
+
+const PROTECTED_END_TASK = /\\(explorer|ApplicationFrameHost|ShellExperienceHost|StartMenuExperienceHost|SearchHost|SearchApp|ShellHost|dwm|csrss|lsass|wininit|winlogon|services|smss)\.exe$/i;
+
+/** True when terminating the PIDs behind `targetHwnds` would also kill any other window (same or different app). */
+export function endTaskAffectsOtherMonitors(key: string, targetHwnds: readonly HWND[]): boolean {
+  const app = desktop.apps.find((a) => a.key === key);
+  if (!app) return false;
+  const allowed = new Set(targetHwnds.map((h) => Number(h)));
+  const targetPids = new Set<number>();
+  for (const w of app.windows) {
+    if (!allowed.has(Number(w.hwnd))) continue;
+    const pid = appProcessOf(w.hwnd);
+    const exe = pid ? exePathOf(pid) : "";
+    if (!pid || pid === process.pid || !exe || PROTECTED_END_TASK.test(exe)) continue;
+    targetPids.add(pid);
+  }
+  if (!targetPids.size) return false;
+  if (desktop.apps.some((a) => a.windows.some((w) => !allowed.has(Number(w.hwnd)) && targetPids.has(appProcessOf(w.hwnd))))) return true;
+  // Also check unfiltered lastListed windows so other-monitor windows excluded by primary/mmMode=2 are caught.
+  for (const w of lastListed.values()) {
+    if (allowed.has(Number(w.hwnd)) || closing.has(Number(w.hwnd))) continue;
+    if (!isWindowVisible(w.hwnd) && !isMinimized(w.hwnd)) continue;
+    if (targetPids.has(appProcessOf(w.hwnd))) return true;
+  }
+  return false;
+}
+
+/**
  * The list follows the shell's own signals (main.tsx): the shell hook (created, destroyed,
  * activated, title redrawn) and WinEvents (foreground, minimized/restored, cloaked), as
  * Explorer's task band does. Acquiring it reads the list once; nothing is polled.
  */
+let pollerUsers = 0;
+let pollerOffs: (() => void)[] = [];
+let watchedMultiMonitorActive = multiMonitorActive();
+
 export const windowsPoller = {
   acquire(): () => void {
-    refreshWindows();
-    // With buttons only on the display where the window is open, a window dragged (or Win+Shift+
-    // arrowed) to another display leaves the dock, and a change of the setting relists them.
-    const offMoved = onShellEvent((event) => {
-      if (event.type === "moved" && buttonsOnOwnDisplayOnly()) scheduleRefresh();
-    });
-    const offPrefs = onTaskbarPrefsChange(scheduleRefresh);
+    if (pollerUsers++ === 0) {
+      watchedMultiMonitorActive = multiMonitorActive();
+      refreshWindows();
+      // With buttons only on the display where the window is open, a window dragged (or Win+Shift+
+      // arrowed) to another display leaves the dock, and a change of the setting relists them.
+      pollerOffs = [
+        onShellEvent((event) => {
+          if (event.type !== "moved") return;
+          const ownDisplay = buttonsOnOwnDisplayOnly();
+          const mmFilter = multiMonitorActive() && taskbarPrefs.mmMode !== 0 && DockWindow.hasLiveSecondary();
+          if (!ownDisplay && !mmFilter) return;
+          const { monitor } = monitorOf(event.hwnd as unknown as HWND);
+          const key = `${monitor.left},${monitor.top}`;
+          if (lastWindowMonitor.has(event.hwnd) && lastWindowMonitor.get(event.hwnd) === key) return;
+          scheduleRefresh();
+        }),
+        onTaskbarPrefsChange(() => {
+          watchedMultiMonitorActive = multiMonitorActive();
+          scheduleRefresh();
+        }),
+        onConfigSaved(() => {
+          const nextMm = multiMonitorActive();
+          if (nextMm === watchedMultiMonitorActive) return;
+          watchedMultiMonitorActive = nextMm;
+          scheduleRefresh();
+        }),
+      ];
+    }
+    let released = false;
     return () => {
-      offMoved();
-      offPrefs();
+      if (released) return;
+      released = true;
+      if (--pollerUsers === 0) {
+        for (const off of pollerOffs.splice(0)) off();
+      }
     };
   },
 };
@@ -436,13 +568,13 @@ export function launch(path: string) {
 }
 
 /** Taskbar click: open, bring forward, cycle windows or minimize, as Windows does. */
-export function activateApp(key: string, launchPath?: string) {
+export function activateApp(key: string, launchPath?: string, scope?: BarScope) {
   // Decide on the live state, not on the last refresh or a foreground event still on its way:
   // a window minimized, restored or activated a moment ago would flip the click's meaning.
   const fg = foregroundWindow();
   if (fg && countsAsApp(fg)) lastForeground = fg;
   refreshWindows();
-  const app = desktop.apps.find((a) => a.key === key);
+  const app = appForBar(key, scope);
   if (!app || app.windows.length === 0) {
     if (launchPath) launch(launchPath);
     return;
@@ -505,28 +637,21 @@ export function openFileLocation(path: string) {
  * "Encerrar tarefa": ends the processes behind the app's windows at once, as the taskbar does
  * with End task on. File Explorer windows are left alone: their process is the shell itself.
  */
-export function endTask(key: string) {
-  const app = desktop.apps.find((a) => a.key === key);
-  if (!app) return;
-  const pids = new Set(app.windows.map((w) => appProcessOf(w.hwnd)));
+export function endTask(key: string, targetHwnds?: readonly HWND[], expectedAffectsOthers?: boolean): boolean {
+  const targets = resolveTargetWindows(key, targetHwnds);
+  if (!targets.length) return true;
+  if (expectedAffectsOthers === false && endTaskAffectsOtherMonitors(key, targets.map((w) => w.hwnd))) return false;
+  const pids = new Set(targets.map((w) => appProcessOf(w.hwnd)));
   for (const pid of pids) {
-    if (!pid || pid === process.pid || /\\explorer\.exe$/i.test(exePathOf(pid))) continue;
+    const exe = pid ? exePathOf(pid) : "";
+    if (!pid || pid === process.pid || !exe || PROTECTED_END_TASK.test(exe)) continue;
     if (!terminateProcess(pid)) console.error("[windows] Não foi possível encerrar o processo", pid);
   }
+  return true;
 }
 
-export function closeApp(key: string) {
-  const app = desktop.apps.find((a) => a.key === key);
-  app?.windows.forEach((w) => closeWindow(w.hwnd));
-}
-/**
- * Whether a window is on the primary display, where Explorer keeps its main taskbar (and the dock
- * stands in for it): the display MonitorFromWindow picks, which for a minimized window is the one
- * it will be restored to. The primary display is the one at the virtual screen's origin.
- */
-function onPrimaryDisplay(hwnd: HWND): boolean {
-  const { monitor } = monitorOf(hwnd);
-  return monitor.left === 0 && monitor.top === 0;
+export function closeApp(key: string, targetHwnds?: readonly HWND[]) {
+  for (const w of resolveTargetWindows(key, targetHwnds)) closeWindow(w.hwnd);
 }
 /**
  * A click on one window's own button (the taskbar set to never combine): the window in front
@@ -558,11 +683,11 @@ export function launchAsAdmin(path: string) {
  * Ctrl+click, as on the taskbar: the app's windows take turns in front, in the button's order; the
  * first press brings the most recently used one. Nothing open: the app starts.
  */
-export function cycleApp(key: string, launchPath?: string) {
+export function cycleApp(key: string, launchPath?: string, scope?: BarScope) {
   const fg = foregroundWindow();
   if (fg && countsAsApp(fg)) lastForeground = fg;
   refreshWindows();
-  const app = desktop.apps.find((a) => a.key === key);
+  const app = appForBar(key, scope);
   if (!app || app.windows.length === 0) {
     if (launchPath) launch(launchPath);
     return;
@@ -577,20 +702,18 @@ export function cycleApp(key: string, launchPath?: string) {
  * Shift+right-click on a one-window button: that window's own system menu at the pointer
  * (WM_POPUPSYSTEMMENU, as Explorer posts it). False when the app has several windows (group menu).
  */
-export function showWindowSystemMenu(key: string, x: number, y: number): boolean {
-  const app = desktop.apps.find((a) => a.key === key);
+export function showWindowSystemMenu(key: string, x: number, y: number, scope?: BarScope): boolean {
+  const app = appForBar(key, scope);
   if (!app || app.windows.length !== 1) return false;
   const hwnd = app.windows[0]!.hwnd;
   lastForeground = hwnd;
   return popupSystemMenu(hwnd, x, y);
 }
 /** The group menu's "Restaurar todas as janelas": SC_RESTORE to each minimized window, as the taskbar sends it. */
-export function restoreApp(key: string) {
-  const app = desktop.apps.find((a) => a.key === key);
-  for (const w of app?.windows ?? []) if (w.minimized) sysCommand(w.hwnd, SC_RESTORE);
+export function restoreApp(key: string, targetHwnds?: readonly HWND[]) {
+  for (const w of resolveTargetWindows(key, targetHwnds)) if (w.minimized) sysCommand(w.hwnd, SC_RESTORE);
 }
 /** The group menu's "Minimizar todas as janelas": SC_MINIMIZE to each window on screen. */
-export function minimizeApp(key: string) {
-  const app = desktop.apps.find((a) => a.key === key);
-  for (const w of app?.windows ?? []) if (!w.minimized) minimizeWindow(w.hwnd);
+export function minimizeApp(key: string, targetHwnds?: readonly HWND[]) {
+  for (const w of resolveTargetWindows(key, targetHwnds)) if (!w.minimized) minimizeWindow(w.hwnd);
 }

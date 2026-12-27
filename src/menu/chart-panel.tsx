@@ -1,4 +1,6 @@
 import { Circle, Input, Line, Path, Polyline, Pressable, Row, Svg, SvgRect, Text, View, Window, store, type AppHandle, type ScreenInfo } from "@tarve/core";
+import { resetCurrentBar } from "../dock/bar-context";
+import { setRenderScale } from "../native/shell-icon";
 import { DockWindow } from "../native/dock-window";
 import { POPUP_RENDERER, surfaceChanged } from "../dock/surfaces";
 import { numeric, onWhite, ui, veil } from "../theme";
@@ -79,6 +81,8 @@ const panel = store({
 });
 
 let src: ChartSource | null = null;
+let srcWindowId: string | null = null;
+let srcBarId: string | undefined;
 let main: (History & { demo?: boolean }) | null = null;
 let other: History | null = null;
 let seq = 0;
@@ -678,6 +682,8 @@ export function ChartPanel() {
 // ---------- the flyout window ----------
 
 function FlyoutView() {
+  setRenderScale(0);
+  resetCurrentBar();
   return (
     <Window
       title={TITLE}
@@ -704,7 +710,7 @@ function place() {
   const width = Math.ceil(size.width * scale);
   const height = Math.ceil(size.height * scale);
   const gap = Math.round(GAP * scale);
-  const center = (src && DockWindow.nodeCenter(src.anchor)) ?? cursorX;
+  const center = (src && DockWindow.nodeCenter(src.anchor, srcBarId)) ?? cursorX;
   const { x, y } = DockWindow.placePopup(width, height, gap, area, center);
   const key = `${x},${y},${width},${height}`;
   if (key === lastBounds) return;
@@ -724,6 +730,9 @@ export async function openChartPanel(source: ChartSource) {
   if (!h) return;
   const ticket = ++opening;
   hideTip();
+  const activeDock = DockWindow.forPoint();
+  srcWindowId = activeDock?.windowId ?? null;
+  srcBarId = activeDock?.barId;
   setChartSource(source);
   const { screens, cursor } = await h.screens();
   if (ticket !== opening) return;
@@ -747,6 +756,8 @@ export async function openChartPanel(source: ChartSource) {
 
 export function closeChartPanel() {
   opening++;
+  srcWindowId = null;
+  srcBarId = undefined;
   if (!shown) return;
   shown = false;
   lastBounds = "";
@@ -761,7 +772,8 @@ export function chartPanelOpen() {
 
 /** Opens the panel for `source`, or closes it when it already shows that tile (a second click on the tile). */
 export function toggleChartPanel(source: ChartSource) {
-  if (shown && panel.key === source.key) return closeChartPanel();
+  const currentWinId = DockWindow.forPoint()?.windowId ?? null;
+  if (shown && panel.key === source.key && (!srcWindowId || srcWindowId === currentWinId)) return closeChartPanel();
   void openChartPanel(source);
 }
 
@@ -782,7 +794,7 @@ export async function initChartPanel(app: AppHandle) {
   // takes the focus from it. A press on the tile that opened it leaves it to that click's toggle.
   handle.onFocusChange((focused, change) => {
     if (focused || !shown) return;
-    if (change.to === "main" && src && DockWindow.pressedOn(src.anchor, change.pointerTarget)) return;
+    if (DockWindow.isDockWindowId(change.to) && (!srcWindowId || change.to === srcWindowId) && src && DockWindow.pressedOn(src.anchor, change.pointerTarget, change.to)) return;
     closeChartPanel();
   });
 }

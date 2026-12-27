@@ -56,7 +56,7 @@ import { t as tr, formatDecimal } from "../../../i18n";
 /** The symbols other tiles of these types show, for "Comparar com" (up to 3, without `self`). */
 function otherSymbols(types: readonly string[], self: string, of: (config: Record<string, unknown>) => string[]) {
   const out: string[] = [];
-  for (const w of config.widgets) {
+  for (const w of [...config.widgets, ...config.secondaryWidgets]) {
     if (!types.includes(w.type)) continue;
     for (const s of of((w.config ?? {}) as Record<string, unknown>)) if (s && s !== self && !out.includes(s)) out.push(s);
   }

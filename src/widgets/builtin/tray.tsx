@@ -30,6 +30,7 @@ import {
 import { inkedIcon } from "../../services/picture-color";
 import { launch, prettyName } from "../../services/windows";
 import { config } from "../../config";
+import { currentBar } from "../../dock/bar-context";
 import { dockEdge, dockVertical } from "../../services/taskbar-prefs";
 import { devicePx, ui, veil, onWhite } from "../../theme";
 import { HitReach, HoverGlow, HoverLight, Tile } from "../ui";
@@ -116,6 +117,7 @@ function applyOrder(icons: TrayIcon[], order: readonly string[] | undefined): Tr
 
 /** What a drag needs of the tray it may land in: its icons in order and how to place one there. */
 interface Placer {
+  barId: string;
   row: string;
   arrow: string;
   /** The row's icons as shown. */
@@ -124,7 +126,7 @@ interface Placer {
   /** Saves `icon` at `slot` (0..n among inline() without it). */
   commit: (icon: TrayIcon, slot: number) => void;
 }
-/** Each tray's placer, by its arrow's node id (the flyout's drag finds its tray by that). */
+/** Each tray's placer, scoped by barId and arrow node id (the flyout's drag finds its tray by that). */
 const placers = new Map<string, Placer>();
 
 /** Centres of the row's buttons along the dock when the drag reached the row (layout before the gap opens). */
@@ -136,13 +138,13 @@ let centers: { key: string; at: number }[] | null = null;
  * (`fromFlyout`) reaches it over the arrow.
  */
 function slotAt(placer: Placer, dragged: string, fromFlyout = false): number {
-  const onRow = DockWindow.pointerOn(placer.row) || (fromFlyout && !placer.inline().length && DockWindow.pointerOn(placer.arrow));
+  const onRow = DockWindow.pointerOn(placer.row, placer.barId) || (fromFlyout && !placer.inline().length && DockWindow.pointerOn(placer.arrow, placer.barId));
   if (!onRow) return -1;
   if (!centers) {
     centers = placer
       .inline()
       .filter((i) => i.key !== dragged)
-      .map((i) => ({ key: i.key, at: DockWindow.nodeCenter(placer.buttonId(i)) ?? 0 }));
+      .map((i) => ({ key: i.key, at: DockWindow.nodeCenter(placer.buttonId(i), placer.barId) ?? 0 }));
   }
   const at = DockWindow.along(cursorPos(), { x: 0, y: 0, width: 0, height: 0 });
   return centers.filter((c) => c.at < at).length;
@@ -174,14 +176,14 @@ const tipLines = (icon: TrayIcon) => icon.tip.split("\n").map((l) => l.trim());
  * without a leave, so an icon gone from the row while hovered gets its leave from the View
  * (leaveGoneButton): its tip and its app's popup would otherwise stay up.
  */
-let barHover: { icon: TrayIcon; id: string } | null = null;
+let barHover: { icon: TrayIcon; id: string; barId: string } | null = null;
 
-function leaveGoneButton(rowIds: string[], prefix: string) {
+function leaveGoneButton(rowIds: string[], prefix: string, barId: string, instanceId: string) {
   const gone = barHover;
-  if (!gone || !gone.id.startsWith(prefix) || rowIds.includes(gone.id)) return;
+  if (!gone || gone.barId !== barId || !gone.id.startsWith(prefix) || rowIds.includes(gone.id)) return;
   barHover = null;
   hoverTrayIcon(gone.icon, false, () => null);
-  hoverTip(`tip:tray:${gone.icon.key}`, () => [], false);
+  hoverTip(`tip:tray:${instanceId}:${gone.icon.key}`, () => [], false, barId);
 }
 
 /** Apps give white icons to a dark taskbar: on a white bar those are drawn in ink. */
@@ -189,15 +191,15 @@ const shownIcon = (icon: TrayIcon) => (onWhite() && inkedIcon(icon.image)) || ic
 /** The flyout is a popup, white only on white pearl: on a bar painted in a light app's colour it stays dark. */
 const flyoutIcon = (icon: TrayIcon) => (config.material === "pearl" && inkedIcon(icon.image)) || icon.image;
 
-function TrayButton(props: { icon: TrayIcon; preview?: boolean; movable?: boolean; placer?: Placer; id?: string }) {
-  const { icon } = props;
+function TrayButton(props: { icon: TrayIcon; barId: string; instanceId: string; preview?: boolean; movable?: boolean; placer?: Placer; id?: string }) {
+  const { icon, barId, instanceId } = props;
   // A version-4 icon without NIF_SHOWTIP draws its own popup (NIN_POPUPOPEN): no standard tooltip.
   const popup = ownsPopup(icon);
-  const box = () => (props.id ? DockWindow.nodeScreenRect(props.id) : null);
+  const box = () => (props.id ? DockWindow.nodeScreenRect(props.id, barId) : null);
   const onHover = (hovered: boolean) => {
     if (props.id) {
-      if (hovered) barHover = { icon, id: props.id };
-      else if (barHover?.id === props.id) barHover = null;
+      if (hovered) barHover = { icon, id: props.id, barId };
+      else if (barHover?.id === props.id && barHover.barId === barId) barHover = null;
     }
     if (hovered && !trayDrag.key) pointIcon(icon, cursorPos(), box());
     hoverTrayIcon(icon, hovered && !trayDrag.key, box);
@@ -213,7 +215,7 @@ function TrayButton(props: { icon: TrayIcon; preview?: boolean; movable?: boolea
           // Its gap starts where it is: once the copy is up, the icon folds as the gap opens.
           if (props.placer) trayDrag.slot = props.placer.inline().findIndex((i) => i.key === icon.key);
           // The copy shows exactly over the icon; the icon goes only once it is up (dragGhost.ready).
-          startDragGhost(shownIcon(icon), trayIcon(), props.placer ? DockWindow.nodeScreenRect(props.placer.buttonId(icon)) : null);
+          startDragGhost(shownIcon(icon), trayIcon(), props.placer ? DockWindow.nodeScreenRect(props.placer.buttonId(icon), barId) : null);
         },
         onDragMove: () => {
           moveDragGhost();
@@ -232,7 +234,7 @@ function TrayButton(props: { icon: TrayIcon; preview?: boolean; movable?: boolea
           // event reaches the dock from there): the icon goes behind the arrow, staying folded
           // away until the registry change takes it out. Released in the row: it takes the place
           // shown, in the same render that closes the gap. Anywhere else: back where it was.
-          const hide = (props.placer && DockWindow.pointerOn(props.placer.arrow)) || pointOnDockMenu(OVERFLOW_MENU, cursorPos());
+          const hide = (props.placer && DockWindow.pointerOn(props.placer.arrow, barId)) || pointOnDockMenu(OVERFLOW_MENU, cursorPos());
           // Every state change of the drop is made before the drag's own is cleared: a render in
           // between drew the icon back at full width for a frame (the dock grew, then shrank).
           if (key && !event.cancelled && hide) {
@@ -243,7 +245,7 @@ function TrayButton(props: { icon: TrayIcon; preview?: boolean; movable?: boolea
             endDragGhost();
             setTrayIconPromoted(icon, false);
           } else {
-            if (key && !event.cancelled && slot >= 0 && props.placer && DockWindow.pointerOn(props.placer.row)) props.placer.commit(icon, slot);
+            if (key && !event.cancelled && slot >= 0 && props.placer && DockWindow.pointerOn(props.placer.row, barId)) props.placer.commit(icon, slot);
             trayDrag.key = "";
             trayDrag.over = false;
             endPlacement();
@@ -272,7 +274,7 @@ function TrayButton(props: { icon: TrayIcon; preview?: boolean; movable?: boolea
   const lifted = leaving || (trayDrag.key === icon.key && dragGhost.ready && trayDrag.slot >= 0);
   // The app's own tip text, shown by the taskbar on hover.
   return (
-    <HoverTip id={`tip:tray:${icon.key}`} tip={() => tipLines(icon)} disabled={props.preview || popup} side="full">
+    <HoverTip id={`tip:tray:${instanceId}:${icon.key}`} tip={() => tipLines(icon)} disabled={props.preview || popup} side="full">
     <Pressable
       id={props.id}
       focusable={false}
@@ -329,21 +331,34 @@ const ARROWS = { bottom: 0xe70e, top: 0xe70d, left: 0xe76c, right: 0xe76b } as c
 
 /** The icons the open flyout shows; it is refreshed only when this changes (no render loop). */
 let shownOverflow = "";
-const overflowKey = (icons: TrayIcon[], zones: string[]) =>
+let overflowOwner: { barId: string; instanceId: string } | null = null;
+const overflowKey = (icons: TrayIcon[], zones: string[], ownerKey: string) =>
   // Read by the bar's render too, which so refreshes the flyout once an icon is redrawn in ink.
-  icons.map((i) => `${i.key}\u0001${i.tip}\u0001${i.showTip}\u0001${i.version}\u0001${typeof flyoutIcon(i)}`).join("\u0002") + "\u0003" + zones.join("\u0001");
+  ownerKey + "\u0004" + icons.map((i) => `${i.key}\u0001${i.tip}\u0001${i.showTip}\u0001${i.version}\u0001${typeof flyoutIcon(i)}`).join("\u0002") + "\u0003" + zones.join("\u0001");
+
+/** Releases per-bar tray drag/hover state when a secondary bar is disposed. */
+export function disposeTrayBarState(barId: string) {
+  const prefix = `${barId}:`;
+  for (const key of [...placers.keys()]) if (key.startsWith(prefix)) placers.delete(key);
+  if (barHover?.barId === barId) barHover = null;
+  if (overflowOwner?.barId === barId) {
+    overflowOwner = null;
+    shownOverflow = "";
+  }
+}
 
 /**
  * The dock nodes of this tray (the arrow and the icon row) where an icon dragged out of the flyout
  * lands on the taskbar; [] when icons cannot be moved (the widget's "Todos" / "Nenhum" modes).
  */
-function openOverflow(icons: TrayIcon[], anchor: string, zones: string[]) {
-  shownOverflow = overflowKey(icons, zones);
+function openOverflow(icons: TrayIcon[], anchor: string, zones: string[], placerKey: string, barId: string, instanceId: string) {
+  overflowOwner = { barId, instanceId };
+  shownOverflow = overflowKey(icons, zones, `${barId}:${instanceId}`);
   // A second press of the arrow puts the flyout away, as on the taskbar.
-  toggleDockMenu(overflowSpec(icons, zones), anchor);
+  toggleDockMenu(overflowSpec(icons, zones, placerKey, barId), anchor);
 }
 
-export function overflowSpec(icons: TrayIcon[], zones: string[]): DockMenuSpec & { id: string } {
+export function overflowSpec(icons: TrayIcon[], zones: string[], placerKey = "", barId = "primary"): DockMenuSpec & { id: string } {
   // The same flyout as Windows: an icon grid that stays open while you click, so an app that
   // opens on a double click gets both clicks.
   const items: DockMenuItem[] = icons.map((icon, index) => {
@@ -367,7 +382,7 @@ export function overflowSpec(icons: TrayIcon[], zones: string[]): DockMenuSpec &
     onHover: (hovered) => {
       if (hovered) pointIcon(icon, cursorPos(), cell());
       if (ownsPopup(icon)) return hoverTrayIcon(icon, hovered, cell);
-      hoverTipAt(`tip:tray-overflow:${icon.key}`, () => tipLines(icon), hovered, cell);
+      hoverTipAt(`tip:tray-overflow:${icon.key}`, () => tipLines(icon), hovered, cell, barId);
     },
     // Dragged out of the flyout and released on this tray in the bar: shown on the taskbar.
     drag: zones.length
@@ -383,14 +398,14 @@ export function overflowSpec(icons: TrayIcon[], zones: string[]): DockMenuSpec &
           move: () => {
             moveDragGhost();
             if (!dragGhost.ready) return;
-            const placer = placers.get(zones[0]!);
+            const placer = placers.get(placerKey);
             const slot = placer ? slotAt(placer, icon.key, true) : -1;
             if (slot !== trayDrag.slot) trayDrag.slot = slot;
           },
           end: (cancelled) => {
-            const placer = placers.get(zones[0]!);
+            const placer = placers.get(placerKey);
             trayDrag.key = "";
-            if (cancelled || !placer || !zones.some((id) => DockWindow.pointerOn(id))) {
+            if (cancelled || !placer || !zones.some((id) => DockWindow.pointerOn(id, placer.barId))) {
               endPlacement();
               endDragGhost();
               return;
@@ -412,7 +427,7 @@ export function overflowSpec(icons: TrayIcon[], zones: string[]): DockMenuSpec &
 }
 
 /** The row's buttons, with the gap where a dragged icon will land (slot among the others). */
-function rowChildren(inline: TrayIcon[], preview: boolean | undefined, movable: boolean, placer: Placer | undefined, buttonId?: (icon: TrayIcon) => string) {
+function rowChildren(inline: TrayIcon[], barId: string, instanceId: string, preview: boolean | undefined, movable: boolean, placer: Placer | undefined, buttonId?: (icon: TrayIcon) => string) {
   // An icon dropped from the flyout is drawn in its place in the same render the gap goes.
   const arrived = !!trayDrag.arriving && inline.some((i) => i.key === trayDrag.arriving);
   // While a drag starts the copy is not up yet: no gap (the icon is still drawn in its place).
@@ -426,7 +441,7 @@ function rowChildren(inline: TrayIcon[], preview: boolean | undefined, movable: 
       if (n === slot) out.push(<Gap key="tray-gap" closing={!!trayDrag.leaving} />);
       n++;
     }
-    out.push(<TrayButton key={icon.key} icon={icon} preview={preview} movable={movable} placer={placer} id={buttonId?.(icon)} />);
+    out.push(<TrayButton key={icon.key} icon={icon} barId={barId} instanceId={instanceId} preview={preview} movable={movable} placer={placer} id={buttonId?.(icon)} />);
   }
   if (slot >= n) out.push(<Gap key="tray-gap" closing={!!trayDrag.leaving} />);
   return out;
@@ -476,6 +491,9 @@ export default defineWidget({
     ];
   },
   View({ ctx, preview }) {
+    const bar = currentBar();
+    const barId = bar.barId;
+    const ownerKey = `${barId}:${ctx.instanceId}`;
     const vertical = dockVertical() && !preview;
     const icons = tray.icons.filter((i) => !i.hidden && i.image);
     const mode = ctx.config.inline;
@@ -492,13 +510,15 @@ export default defineWidget({
     // again, so an unconditional update would loop forever.
     const arrow = `tray-overflow:${ctx.instanceId}`;
     const row = `tray-icons:${ctx.instanceId}`;
+    const placerKey = `${barId}:${arrow}`;
     // Moving icons only means something while Windows' own choice decides what shows.
     const movable = mode === "promoted" && !allShown && !preview;
     const zones = movable ? [arrow, row] : [];
     const buttonId = (icon: TrayIcon) => `tray-btn:${ctx.instanceId}:${icon.key}`;
-    if (!preview) leaveGoneButton(inline.map(buttonId), `tray-btn:${ctx.instanceId}:`);
+    if (!preview) leaveGoneButton(inline.map(buttonId), `tray-btn:${ctx.instanceId}:`, barId, ctx.instanceId);
     const placer: Placer | undefined = movable
       ? {
+          barId,
           row,
           arrow,
           inline: () => inline,
@@ -513,11 +533,12 @@ export default defineWidget({
           },
         }
       : undefined;
-    if (placer) placers.set(arrow, placer);
-    const key = overflowKey(overflow, zones);
-    if (!preview && key !== shownOverflow) {
+    if (placer) placers.set(placerKey, placer);
+    else placers.delete(placerKey);
+    const key = overflowKey(overflow, zones, ownerKey);
+    if (!preview && menuOpen() && overflowOwner?.barId === barId && overflowOwner?.instanceId === ctx.instanceId && key !== shownOverflow) {
       shownOverflow = key;
-      queueMicrotask(() => updateDockMenu(OVERFLOW_MENU, overflow.length ? overflowSpec(overflow, zones) : null));
+      queueMicrotask(() => updateDockMenu(OVERFLOW_MENU, overflow.length ? overflowSpec(overflow, zones, placerKey, barId) : null));
     }
     // A bar icon held over the arrow opens the flyout; dropped there it goes behind it (IsPromoted 0), as on Windows 11.
     const arrowDrop = movable
@@ -532,8 +553,9 @@ export default defineWidget({
             dragOpenTimer = setTimeout(() => {
               if (!trayDrag.key || !trayDrag.over || menuOpen() || !overflow.length) return;
               openedByDrag = true;
-              shownOverflow = overflowKey(overflow, zones);
-              toggleDockMenu(overflowSpec(overflow, zones), arrow, { activate: false });
+              overflowOwner = { barId, instanceId: ctx.instanceId };
+              shownOverflow = overflowKey(overflow, zones, ownerKey);
+              toggleDockMenu(overflowSpec(overflow, zones, placerKey, barId), arrow, { activate: false });
             }, 400);
           },
           onDragLeave: () => {
@@ -553,7 +575,7 @@ export default defineWidget({
         {allShown ? null : (
         <Pressable
           id={preview ? undefined : arrow}
-          onClick={() => overflow.length && openOverflow(overflow, arrow, zones)}
+          onClick={() => overflow.length && openOverflow(overflow, arrow, zones, placerKey, barId, ctx.instanceId)}
           {...arrowDrop}
           style={{
             width: vertical ? 30 : 26,
@@ -578,7 +600,7 @@ export default defineWidget({
         )}
         {inline.length || (movable && trayDrag.slot >= 0) ? (
           <View id={preview ? undefined : row} style={{ direction: vertical ? "column" : "row", align: "center", gap: 0 }}>
-            {rowChildren(inline, preview, movable, placer, preview ? undefined : buttonId)}
+            {rowChildren(inline, barId, ctx.instanceId, preview, movable, placer, preview ? undefined : buttonId)}
           </View>
         ) : (
           <View id={preview ? undefined : row} />

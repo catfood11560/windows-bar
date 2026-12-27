@@ -1,5 +1,5 @@
 import { onShellEvent } from "../native/shell-events";
-import { dockCovered, onDockCoveredChange } from "./poller";
+import { dockCovered, onDockCoveredChange, onPrimaryDockCoveredChange } from "./poller";
 
 /**
  * One clock for the whole dock, like the taskbar clock: Explorer keeps a single timer armed for the
@@ -129,7 +129,7 @@ function resync(all: boolean) {
 }
 
 function listen() {
-  const offCover = onDockCoveredChange(() => {
+  const catchUp = () => {
     const now = Date.now();
     if (!dockCovered()) {
       // Back in front: whoever had a wake due while resting catches up once.
@@ -142,7 +142,9 @@ function listen() {
       }
     }
     resync(false);
-  });
+  };
+  const offCover = onDockCoveredChange(catchUp);
+  const offPrimaryCover = onPrimaryDockCoveredChange(() => resync(false));
   const offShell = onShellEvent((event) => {
     // WM_POWERBROADCAST (resume reports a power status change), WM_DISPLAYCHANGE (monitors wake),
     // WM_SETTINGCHANGE / WM_TIMECHANGE (time or zone set): re-check against the monotonic clock.
@@ -153,6 +155,7 @@ function listen() {
   });
   return () => {
     offCover();
+    offPrimaryCover();
     offShell();
   };
 }

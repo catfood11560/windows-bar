@@ -1,4 +1,6 @@
 import { Text, View, Window, store, type AppHandle, type Child, type ScreenInfo } from "@tarve/core";
+import { currentBar, resetCurrentBar } from "../dock/bar-context";
+import { setRenderScale } from "../native/shell-icon";
 import { dockUi, widgetDrag } from "../dock/state";
 import { POPUP_RENDERER } from "../dock/surfaces";
 import { DockWindow } from "../native/dock-window";
@@ -24,6 +26,7 @@ const tip = store({ lines: [] as string[] });
 const popup = createPopup();
 let handle: AppHandle | undefined;
 let anchor = "";
+let anchorBarId = "primary";
 let source: (() => string[]) | null = null;
 let shown = false;
 let size = { width: 0, height: 0 };
@@ -33,11 +36,14 @@ let cursorX = 0;
 let showTimer: ReturnType<typeof setTimeout> | undefined;
 /** A click puts the tip away until the pointer leaves that node, as on the taskbar. */
 let dismissed = "";
+let dismissedBarId = "";
 /** Physical screen box of a source outside the dock (an icon in the hidden-icons flyout). */
 type Rect = { x: number; y: number; width: number; height: number };
 let anchorRect: (() => Rect | null) | null = null;
 
 function TipView() {
+  setRenderScale(0);
+  resetCurrentBar();
   return (
     <Window
       title={TITLE}
@@ -93,7 +99,7 @@ function place() {
     popup.place({ x, y, width, height }, scale);
     return;
   }
-  const center = DockWindow.nodeCenter(anchor) ?? cursorX;
+  const center = DockWindow.nodeCenter(anchor, anchorBarId) ?? cursorX;
   const { x, y } = DockWindow.placePopup(width, height, gap, area, center);
   popup.place({ x, y, width, height }, scale);
 }
@@ -118,12 +124,12 @@ function read(get: () => string[]) {
   }
 }
 
-async function open(id: string, get: () => string[]) {
-  if (!handle || blocked() || anchor !== id) return;
+async function open(id: string, barId: string, get: () => string[]) {
+  if (!handle || blocked() || anchor !== id || anchorBarId !== barId) return;
   const lines = read(get);
   if (!lines.length) return;
   const { screens, cursor } = await handle.screens();
-  if (anchor !== id) return;
+  if (anchor !== id || anchorBarId !== barId) return;
   const screen = screenAt(screens, cursor);
   if (screen) {
     scale = screen.scale || 1;
@@ -134,7 +140,7 @@ async function open(id: string, get: () => string[]) {
   tip.lines = lines;
   // Let the new text lay out (onSize) before placing, so it never flashes at the old size.
   setTimeout(() => {
-    if (anchor !== id || source !== get || blocked()) return;
+    if (anchor !== id || anchorBarId !== barId || source !== get || blocked()) return;
     shown = true;
     place();
     popup.show();
@@ -157,36 +163,43 @@ function close() {
 export function hideTip() {
   clearTimeout(showTimer);
   clearTimeout(leaveTimer);
-  if (anchor) dismissed = anchor;
+  if (anchor) {
+    dismissed = anchor;
+    dismissedBarId = anchorBarId;
+  }
   anchor = "";
   close();
 }
 
 /** The pointer entered (or left) a node with a tip. Another tip already up switches at once. */
-export function hoverTip(id: string, get: () => string[], hovered: boolean) {
-  hoverTipAt(id, get, hovered, null);
+export function hoverTip(id: string, get: () => string[], hovered: boolean, barId = "primary") {
+  hoverTipAt(id, get, hovered, null, barId);
 }
 
 /**
  * hoverTip for something drawn outside the dock window (the hidden-icons flyout): `rect` gives its
  * physical screen box, and the tip goes above it, as Windows shows the tooltips of overflow icons.
  */
-export function hoverTipAt(id: string, get: () => string[], hovered: boolean, rect: (() => Rect | null) | null) {
+export function hoverTipAt(id: string, get: () => string[], hovered: boolean, rect: (() => Rect | null) | null, barId = "primary") {
   if (!hovered) {
-    if (dismissed === id) dismissed = "";
-    if (anchor !== id) return;
+    if (dismissed === id && dismissedBarId === barId) {
+      dismissed = "";
+      dismissedBarId = "";
+    }
+    if (anchor !== id || anchorBarId !== barId) return;
     clearTimeout(showTimer);
     anchor = "";
     // A short grace: moving onto the next icon switches the tip instead of closing it.
     leaveTimer = setTimeout(close, 150);
     return;
   }
-  if (anchor === id || dismissed === id) return;
+  if ((anchor === id && anchorBarId === barId) || (dismissed === id && dismissedBarId === barId)) return;
   clearTimeout(showTimer);
   clearTimeout(leaveTimer);
   anchor = id;
+  anchorBarId = barId;
   anchorRect = rect;
-  showTimer = setTimeout(() => void open(id, get), shown ? 0 : DELAY);
+  showTimer = setTimeout(() => void open(id, barId, get), shown ? 0 : DELAY);
 }
 
 export async function initHoverTip(app: AppHandle) {
@@ -225,11 +238,12 @@ function stopRefresh() {
  */
 export function HoverTip(props: { id: string; tip: () => string[]; disabled?: boolean; side?: "full"; children: Child }) {
   if (props.disabled || (dockVertical() && props.side !== "full")) return <>{props.children}</>;
+  const barId = currentBar().barId;
   return (
     <View
       id={props.id}
-      onPointerMove={() => hoverTip(props.id, props.tip, true)}
-      onPointerLeave={() => hoverTip(props.id, props.tip, false)}
+      onPointerMove={() => hoverTip(props.id, props.tip, true, barId)}
+      onPointerLeave={() => hoverTip(props.id, props.tip, false, barId)}
       style={{ direction: "row", align: "center", shrink: 0 }}
     >
       {props.children}
