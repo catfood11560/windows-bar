@@ -89,6 +89,8 @@ export const attentionPresets: Record<Exclude<AttentionStyle, "custom">, Attenti
 export interface DockConfig {
   version: 2;
   widgets: WidgetInstance[];
+  /** Exclude WS_EX_TOOLWINDOW windows from the bar even when WS_EX_APPWINDOW is also set. */
+  hideToolWindows: boolean;
   /** Reserve a strip at the bottom of the screen so maximized windows stop above the dock. */
   reserveSpace: boolean;
   /** Floating dock with reserved space: paint the strip in the colour of the app in front. */
@@ -263,6 +265,7 @@ export const defaultConfig = (): DockConfig => ({
   attentionStyle: "windows",
   ...attentionPresets.windows,
   stackedIcons: true,
+  hideToolWindows: false,
   multiWindowClick: "list",
   previewDelay: 400,
   autostart: false,
@@ -282,7 +285,9 @@ function load(): DockConfig {
   try {
     if (existsSync(configPath)) {
       const parsed = JSON.parse(readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")) as Partial<Omit<DockConfig, "version">> & { version?: number };
-      const loaded: DockConfig = { ...defaultConfig(), ...parsed, version: 2 };
+      const defaults = defaultConfig();
+      const loaded: DockConfig = { ...defaults, ...parsed, version: 2 };
+      loaded.hideToolWindows = typeof parsed.hideToolWindows === "boolean" ? parsed.hideToolWindows : defaults.hideToolWindows;
       // Before version 2 the height of a floating dock held its margins: the dock keeps its size.
       // It was never under 32 px: less would turn into 0, the taskbar's height.
       if ((parsed.version ?? 1) < 2 && loaded.barHeight && loaded.mode === "floating" && loaded.reserveSpace && !loaded.autoHide) loaded.barHeight = Math.max(32, loaded.barHeight - 2 * loaded.bottomMargin);
